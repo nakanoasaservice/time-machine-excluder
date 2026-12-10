@@ -21,6 +21,11 @@ on:
 permissions:
   contents: write
 
+# One run per tag at a time: a second one waits and then finds the work done.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
   FORMULA: tap/Formula/time-machine-excluder.rb
@@ -144,10 +149,15 @@ jobs:
 
   # A release that fails has so far always failed on GitHub's side: no macOS
   # runner came free, or an API answered 500. rerun.yml starts the job again,
-  # three times at most; nothing it does is done twice.
+  # three times at most; nothing it does is done twice. A job no runner took
+  # ends as cancelled, not failed, though nobody cancelled the run: hence the
+  # condition.
   retry:
     needs: release
-    if: failure() && fromJSON(github.run_attempt) < 4
+    if: >-
+      !cancelled() &&
+      (needs.release.result == 'failure' || needs.release.result == 'cancelled') &&
+      fromJSON(github.run_attempt) < 4
     runs-on: ubuntu-slim
     permissions:
       actions: write

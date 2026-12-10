@@ -81,14 +81,18 @@ jobs:
           echo "changes: $CHANGES, test: $TEST"
           [ "$CHANGES" = success ] && { [ "$TEST" = success ] || [ "$TEST" = skipped ]; }
 
-  # No macOS runner coming free fails the job without running it. That is
-  # GitHub's trouble, not the change's: rerun.yml starts the job again.
+  # When no macOS runner comes free, the job ends as cancelled without having
+  # run, though nobody cancelled the run. That is GitHub's trouble, not the
+  # change's: rerun.yml starts the job again.
   retry:
     needs: test
-    if: failure() && fromJSON(github.run_attempt) < 4
+    if: >-
+      !cancelled() && needs.test.result == 'cancelled' &&
+      fromJSON(github.run_attempt) < 4
     runs-on: ubuntu-slim
     permissions:
       actions: write
+      checks: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
