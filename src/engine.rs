@@ -133,6 +133,8 @@ pub enum Action {
     Failed,
     Included,
     WouldInclude,
+    /// `undo` was given a directory that is not excluded.
+    NotExcluded,
 }
 
 impl Action {
@@ -148,6 +150,7 @@ impl Action {
             Action::Failed => "failed",
             Action::Included => "included",
             Action::WouldInclude => "would include",
+            Action::NotExcluded => "not excluded",
         }
     }
 }
