@@ -29,7 +29,15 @@ nix run github:nakanoasaservice/time-machine-excluder -- scan --dry-run   # try 
 nix profile install github:nakanoasaservice/time-machine-excluder
 ```
 
-Without Nix, build it with Cargo (see [Building](#building)) and put the binary somewhere permanent.
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install nakanoasaservice/tap/time-machine-excluder
+```
+
+Or build it with Cargo (see [Building](#building)) and put the binary somewhere permanent.
+
+Under Homebrew, `brew services start time-machine-excluder` runs the same background agent as `time-machine-excluder service install`, under the same name: use one or the other. After `brew upgrade`, `brew services restart time-machine-excluder` puts the new version to work.
 
 ### Home Manager
 
@@ -155,7 +163,7 @@ Asking git is the one thing that starts another process: about 30 ms of low-prio
 
 macOS ties the permission to the exact binary. Until time-machine-excluder ships as a signed release, every new build counts as a new program and is asked about again.
 
-Install the binary somewhere permanent before `service install`: the agent runs the exact path it was installed from.
+Install the binary somewhere permanent before `service install`: the agent runs the exact path it was installed from. (From Homebrew, that is the path that stays the same across upgrades.)
 
 ## Undoing everything
 

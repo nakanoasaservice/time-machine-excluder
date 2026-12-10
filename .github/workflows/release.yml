@@ -1,0 +1,62 @@
+name: Release
+
+# Pushing a tag like v0.1.0 builds the program for both kinds of Mac and
+# publishes the archives with a release, which is where the Homebrew formula
+# downloads them from. Started by hand, it builds the same archives and keeps
+# them with the run, without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+      # The checks in ci.yml use the toolchain flake.lock pins. This build
+      # needs the standard library for a second architecture, which rustup
+      # has at hand.
+      - name: Build for Apple Silicon and Intel
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default stable
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Pack one archive for each
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir dist
+          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:amd64; do
+            target=${pair%%:*}
+            arch=${pair##*:}
+            stage=$(mktemp -d)
+            cp "target/$target/release/time-machine-excluder" LICENSE README.md "$stage/"
+            tar -czf "dist/time-machine-excluder_${VERSION}_darwin_${arch}.tar.gz" -C "$stage" time-machine-excluder LICENSE README.md
+          done
+          target/aarch64-apple-darwin/release/time-machine-excluder --version
+          shasum -a 256 dist/*
+      - name: Keep the archives with this run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: archives
+          path: dist/
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
