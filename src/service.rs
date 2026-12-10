@@ -88,6 +88,26 @@ pub fn is_watching(config: &Path) -> bool {
     canonical(&agent_config) == canonical(config)
 }
 
+/// The path to hand launchd for `program`, which is canonical. Homebrew keeps
+/// every version of a formula in a directory of its own
+/// (`Cellar/<formula>/<version>`) and removes it on upgrade, which would leave
+/// the agent pointing at nothing. `opt/<formula>` always leads to the version
+/// in use, so that is the path to remember.
+fn lasting_path(program: &Path) -> PathBuf {
+    let parts: Vec<_> = program.components().collect();
+    if let Some(cellar) = parts.iter().position(|part| part.as_os_str() == "Cellar")
+        && parts.len() > cellar + 3
+    {
+        let prefix: PathBuf = parts[..cellar].iter().collect();
+        let inside: PathBuf = parts[cellar + 3..].iter().collect();
+        let through_opt = prefix.join("opt").join(parts[cellar + 1]).join(inside);
+        if fs::canonicalize(&through_opt).is_ok_and(|same| same == program) {
+            return through_opt;
+        }
+    }
+    program.to_path_buf()
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -102,6 +122,13 @@ fn config_in_plist(text: &str) -> Option<PathBuf> {
     let mut args = args.lines().filter_map(|l| l.trim().strip_prefix("<string>")?.strip_suffix("</string>"));
     args.find(|a| *a == "--config")?;
     args.next().map(|path| PathBuf::from(xml_unescape(path)))
+}
+
+/// Where the agent described by a plist writes its log. An agent set up by
+/// something else (`brew services`, say) may not use [`log_path`].
+fn log_in_plist(text: &str) -> Option<PathBuf> {
+    let value = text.split_once("<key>StandardErrorPath</key>")?.1.split_once("</string>")?.0;
+    Some(PathBuf::from(xml_unescape(value.split_once("<string>")?.1)))
 }
 
 fn plist(program: &Path, config: Option<&Path>, log: &Path) -> String {
@@ -147,6 +174,7 @@ fn install(config: Option<&Path>) -> Result<()> {
         bail!("none of the configured roots exist");
     }
     let program = env::current_exe().and_then(fs::canonicalize).context("cannot locate the time-machine-excluder binary")?;
+    let program = lasting_path(&program);
     let config = config.map(fs::canonicalize).transpose().context("cannot resolve the config path")?;
     let (plist_path, log) = (plist_path()?, log_path()?);
     for dir in [plist_path.parent(), log.parent()].into_iter().flatten() {
@@ -207,7 +235,11 @@ fn uninstall() -> Result<()> {
 }
 
 fn status() -> Result<ExitCode> {
-    let (plist_path, log) = (plist_path()?, log_path()?);
+    let plist_path = plist_path()?;
+    let log = match fs::read_to_string(&plist_path).ok().and_then(|text| log_in_plist(&text)) {
+        Some(log) => log,
+        None => log_path()?,
+    };
     if !plist_path.exists() {
         println!("The agent is not installed. `time-machine-excluder service install` sets it up.");
         return Ok(ExitCode::FAILURE);
@@ -270,6 +302,41 @@ mod tests {
         assert_eq!(config_in_plist(&plist(exe, Some(Path::new("/Users/a&b/<c>.toml")), log)), Some(PathBuf::from("/Users/a&b/<c>.toml")));
         assert_eq!(config_in_plist(&plist(exe, None, log)), None, "the default configuration");
         assert_eq!(config_in_plist("not a plist"), None);
+    }
+
+    #[test]
+    fn the_log_an_agent_writes_can_be_read_back() {
+        let (exe, log) = (Path::new("/opt/bin/time-machine-excluder"), Path::new("/Users/a&b/Library/Logs/time-machine-excluder.log"));
+        assert_eq!(log_in_plist(&plist(exe, None, log)).as_deref(), Some(log));
+        // As `brew services` writes it.
+        let brewed = "\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>StandardErrorPath</key>\n\t<string>/opt/homebrew/var/log/time-machine-excluder.log</string>\n";
+        assert_eq!(log_in_plist(brewed), Some(PathBuf::from("/opt/homebrew/var/log/time-machine-excluder.log")));
+        assert_eq!(log_in_plist("not a plist"), None);
+    }
+
+    #[test]
+    fn an_agent_installed_from_homebrew_survives_an_upgrade() {
+        let t = tempfile::tempdir().unwrap();
+        let prefix = fs::canonicalize(t.path()).unwrap();
+        let keg = prefix.join("Cellar/time-machine-excluder/0.1.0");
+        fs::create_dir_all(keg.join("bin")).unwrap();
+        fs::create_dir_all(prefix.join("opt")).unwrap();
+        let program = keg.join("bin/time-machine-excluder");
+        fs::write(&program, "").unwrap();
+
+        // Not linked into opt (a keg-only install, or no Homebrew at all): nothing better is known.
+        assert_eq!(lasting_path(&program), program);
+        std::os::unix::fs::symlink("../Cellar/time-machine-excluder/0.1.0", prefix.join("opt/time-machine-excluder")).unwrap();
+        assert_eq!(lasting_path(&program), prefix.join("opt/time-machine-excluder/bin/time-machine-excluder"));
+
+        // An older version left behind is not what opt leads to.
+        let older = prefix.join("Cellar/time-machine-excluder/0.0.9/bin/time-machine-excluder");
+        fs::create_dir_all(older.parent().unwrap()).unwrap();
+        fs::write(&older, "").unwrap();
+        assert_eq!(lasting_path(&older), older);
+        // Anything else is left as it is.
+        let elsewhere = Path::new("/nix/store/abc-time-machine-excluder-0.1.0/bin/time-machine-excluder");
+        assert_eq!(lasting_path(elsewhere), elsewhere);
     }
 
     #[test]
