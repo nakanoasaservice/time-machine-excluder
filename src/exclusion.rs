@@ -5,11 +5,18 @@
 //! Cargo makes for `target/`). It needs no root, travels with the directory when
 //! it is moved, and disappears when the directory is deleted. That attribute is
 //! the single source of truth: daneel keeps no database of what it excluded.
+//!
+//! One quirk, measured on macOS 27: a few milliseconds after the call returns,
+//! the API applies the attribute a second time, by path, from within the calling
+//! process. Setting it twice is harmless, so nothing here depends on it, but
+//! code that clears an exclusion right after setting it *in the same process*
+//! (only `doctor` and tests would) cannot expect the removal to stick. Separate
+//! invocations, such as `daneel exclude` followed by `daneel undo`, are unaffected.
 
 use std::io;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use objc2_core_foundation::{CFBoolean, CFType, CFURL, kCFBooleanFalse, kCFBooleanTrue, kCFURLIsExcludedFromBackupKey};
 
 /// What Time Machine reads.
@@ -96,6 +103,26 @@ pub fn include(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Check that an exclusion can be set and cleared, using two new directories
+/// inside `scratch`.
+pub fn self_test(scratch: &Path) -> Result<()> {
+    let (set, cleared) = (scratch.join("set"), scratch.join("cleared"));
+    for dir in [&set, &cleared] {
+        std::fs::create_dir(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    exclude(&set, "self-test")?;
+    // Clearing is checked on a second directory that carries a copy of the
+    // attribute: on `set` the removal would race with the API's own late
+    // second write (see the module documentation).
+    let value = xattr::get(&set, TM_XATTR)?.context("the attribute vanished")?;
+    xattr::set(&cleared, TM_XATTR, &value)?;
+    include(&cleared)?;
+    if is_excluded(&cleared) {
+        bail!("the attribute could not be cleared again");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,10 +145,25 @@ mod tests {
         std::fs::create_dir(&child).unwrap();
         assert_eq!(excluded_ancestor(&child), Some(dir.as_path()));
 
-        include(&dir).unwrap();
-        assert!(!is_excluded(&dir));
-        assert_eq!(managed_by(&dir), None);
-        assert_eq!(excluded_ancestor(&child), None);
+        // `include` is exercised on a directory whose attributes were copied
+        // over, not set through the API in this process (see the module docs).
+        let other = t.path().join("other");
+        std::fs::create_dir_all(other.join("pkg")).unwrap();
+        xattr::set(&other, TM_XATTR, &raw).unwrap();
+        xattr::set(&other, MANAGED_XATTR, b"manual").unwrap();
+        assert_eq!(excluded_ancestor(&other.join("pkg")), Some(other.as_path()));
+        include(&other).unwrap();
+        assert!(!is_excluded(&other));
+        assert_eq!(managed_by(&other), None);
+        assert_eq!(excluded_ancestor(&other.join("pkg")), None);
+    }
+
+    #[test]
+    fn self_test_passes_and_leaves_its_directories_behind_for_the_caller() {
+        let t = tempfile::tempdir().unwrap();
+        self_test(t.path()).unwrap();
+        assert!(is_excluded(&t.path().join("set")) && t.path().join("cleared").is_dir());
+        assert!(self_test(&t.path().join("missing")).is_err());
     }
 
     #[test]

@@ -50,8 +50,36 @@ pub fn is_loaded() -> bool {
     loaded().is_some()
 }
 
+/// Is the agent running, and reading the configuration at `config`?
+/// (An agent set up for some other configuration is none of the caller's business.)
+pub fn is_watching(config: &Path) -> bool {
+    if !is_loaded() {
+        return false;
+    }
+    let Ok(home) = home() else { return true };
+    let agent_config = plist_path()
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|text| config_in_plist(&text))
+        .unwrap_or_else(|| crate::config::Config::default_path(&home));
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canonical(&agent_config) == canonical(config)
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// The `--config` argument in a launchd entry written by [`plist`], if any.
+fn config_in_plist(text: &str) -> Option<PathBuf> {
+    let args = text.split_once("<key>ProgramArguments</key>")?.1.split_once("</array>")?.0;
+    let mut args = args.lines().filter_map(|l| l.trim().strip_prefix("<string>")?.strip_suffix("</string>"));
+    args.find(|a| *a == "--config")?;
+    args.next().map(|path| PathBuf::from(xml_unescape(path)))
 }
 
 fn plist(program: &Path, config: Option<&Path>, log: &Path) -> String {
@@ -113,8 +141,7 @@ fn install(config: Option<&Path>) -> Result<()> {
         );
     }
     println!(
-        "\nmacOS keeps background programs out of Desktop, Documents and Downloads. If you keep projects there, add\n  {}\nto System Settings > Privacy & Security > Full Disk Access, then run `daneel service install` again.",
-        program.display()
+        "\nmacOS may now ask whether \"daneel\" may access Desktop, Documents and Downloads. Allow the ones where you keep\nprojects. Everything else is watched while those dialogs are open, and `skip` in the config avoids them altogether."
     );
     Ok(())
 }
@@ -179,6 +206,14 @@ mod tests {
         let args: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("<string>")).map(|l| l.trim_end_matches("</string>")).collect();
         assert_eq!(args, [LABEL, "/opt/bin/daneel", "--config", "/Users/a&amp;b/c.toml", "watch", "Background", "/tmp/daneel.log", "/tmp/daneel.log"]);
         assert!(text.contains("<key>KeepAlive</key>\n\t<true/>"));
+    }
+
+    #[test]
+    fn the_config_an_agent_uses_can_be_read_back() {
+        let (exe, log) = (Path::new("/opt/bin/daneel"), Path::new("/tmp/daneel.log"));
+        assert_eq!(config_in_plist(&plist(exe, Some(Path::new("/Users/a&b/<c>.toml")), log)), Some(PathBuf::from("/Users/a&b/<c>.toml")));
+        assert_eq!(config_in_plist(&plist(exe, None, log)), None, "the default configuration");
+        assert_eq!(config_in_plist("not a plist"), None);
     }
 
     #[test]

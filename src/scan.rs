@@ -31,7 +31,13 @@ impl ScanReport {
     }
 }
 
-fn walker(roots: &[PathBuf]) -> Option<WalkParallel> {
+/// A parallel walker over `roots` that never opens the `closed` directories.
+///
+/// Returning `Skip` from the visitor is not enough for those: by the time the
+/// visitor sees a directory the walker has already opened it, and merely
+/// opening Desktop, Documents or Downloads makes macOS show a permission
+/// dialog and blocks until someone answers it.
+fn walker(roots: &[PathBuf], closed: Vec<PathBuf>) -> Option<WalkParallel> {
     let (first, rest) = roots.split_first()?;
     let mut builder = WalkBuilder::new(first);
     for root in rest {
@@ -39,11 +45,14 @@ fn walker(roots: &[PathBuf]) -> Option<WalkParallel> {
     }
     // No gitignore handling, hidden directories included, stay on one volume.
     builder.standard_filters(false).follow_links(false).same_file_system(true);
+    if !closed.is_empty() {
+        builder.filter_entry(move |entry| !closed.iter().any(|c| c == entry.path()));
+    }
     Some(builder.build_parallel())
 }
 
 /// The path behind a "permission denied" walk error (macOS privacy protection
-/// reports EPERM for Desktop, Documents, Downloads, ... without Full Disk Access).
+/// reports EPERM for Desktop, Documents, Downloads, ... once access is refused).
 fn denied_path(err: &ignore::Error) -> Option<PathBuf> {
     fn path_of(err: &ignore::Error) -> Option<PathBuf> {
         match err {
@@ -62,6 +71,12 @@ fn settles(action: Action) -> bool {
 /// Walk `roots`, excluding every directory the engine says should be excluded.
 /// `with_caches` also handles the fixed `[caches]` paths from the config.
 pub fn scan(engine: &Engine, roots: &[PathBuf], with_caches: bool, dry_run: bool) -> ScanReport {
+    scan_deferring(engine, roots, &[], with_caches, dry_run)
+}
+
+/// [`scan`], but without so much as opening the `defer` directories: the
+/// caller scans those separately (see the watcher's permission gates).
+pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool, dry_run: bool) -> ScanReport {
     let started = Instant::now();
     let cfg = &engine.cfg;
     let records = Mutex::new(Vec::new());
@@ -95,7 +110,8 @@ pub fn scan(engine: &Engine, roots: &[PathBuf], with_caches: bool, dry_run: bool
         }
     }
 
-    if let Some(walker) = walker(&walk_roots) {
+    let closed = cfg.skip.iter().chain(defer).cloned().collect();
+    if let Some(walker) = walker(&walk_roots, closed) {
         walker.run(|| {
             let (note, covered, unreadable, dirs) = (&note, &covered, &unreadable, &dirs);
             Box::new(move |entry| {
@@ -113,6 +129,7 @@ pub fn scan(engine: &Engine, roots: &[PathBuf], with_caches: bool, dry_run: bool
                 }
                 let path = entry.path();
                 dirs.fetch_add(1, Relaxed);
+                // (Skip directories below a root never get here; one given as a root does.)
                 if cfg.is_skip_dir(path) || (with_caches && cfg.is_cache_path(path)) {
                     return Skip;
                 }
@@ -181,7 +198,7 @@ pub fn footprint(engine: &Engine, roots: &[PathBuf]) -> Footprint {
     let listed =
         |path: &Path| Listed { path: path.to_path_buf(), managed: exclusion::managed_by(path), matches: engine.classify(path).map(|r| r.label()), bytes: None };
 
-    if let Some(walker) = walker(roots) {
+    if let Some(walker) = walker(roots, cfg.skip.clone()) {
         walker.run(|| {
             let (excluded, keep_marked, unreadable, listed) = (&excluded, &keep_marked, &unreadable, &listed);
             Box::new(move |entry| {
@@ -288,6 +305,34 @@ mod tests {
     }
 
     #[test]
+    fn skipped_and_deferred_directories_are_never_even_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        // Opening Desktop, Documents or Downloads is what makes macOS show its
+        // permission dialog, so "not descending" is not enough. A directory
+        // without read permission reports an error when it is opened: no error
+        // here means nothing tried.
+        let t = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(t.path()).unwrap();
+        tree(&home);
+        fs::create_dir_all(home.join("Documents/site/node_modules")).unwrap();
+        fs::write(home.join("Documents/site/package.json"), "{}").unwrap();
+        let e = engine(&home, "");
+        let locked = [home.join("Library"), home.join("Documents")];
+        let set_mode = |mode| locked.iter().for_each(|d| fs::set_permissions(d, fs::Permissions::from_mode(mode)).unwrap());
+
+        set_mode(0o000);
+        let deferring = scan_deferring(&e, &e.cfg.roots, &locked[1..], true, true);
+        let listing = footprint(&e, &e.cfg.roots);
+        let plain = scan(&e, &e.cfg.roots, true, true);
+        set_mode(0o755);
+
+        assert_eq!(deferring.unreadable, Vec::<PathBuf>::new());
+        assert_eq!(deferring.count(Action::WouldExclude), 4);
+        assert_eq!(listing.unreadable, [home.join("Documents")], "listing leaves skip directories closed too");
+        assert_eq!(plain.unreadable, [home.join("Documents")], "without deferring, Documents is opened like any other directory");
+    }
+
+    #[test]
     fn scan_excludes_matches_and_is_idempotent() {
         let t = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(t.path()).unwrap();
@@ -310,10 +355,20 @@ mod tests {
         let second = scan(&e, &e.cfg.roots, true, false);
         assert_eq!((second.count(Action::Excluded), second.count(Action::AlreadyExcluded)), (0, 4));
 
-        // Deleting and recreating a directory drops the attribute; the next scan restores it.
+        // Deleting and recreating a directory drops the attribute; the next scan
+        // makes sure it is back. (The count is not checked for this one: the API
+        // call made by the first scan re-applies its attribute by path a few
+        // milliseconds later, in this process, and may get to the new directory
+        // first. See the `exclusion` module.)
         fs::remove_dir_all(home.join("a/node_modules")).unwrap();
         fs::create_dir(home.join("a/node_modules")).unwrap();
-        assert_eq!(scan(&e, &e.cfg.roots, true, false).count(Action::Excluded), 1);
+        // A project that did not exist before is counted exactly.
+        fs::create_dir_all(home.join("f/node_modules")).unwrap();
+        fs::write(home.join("f/package.json"), "{}").unwrap();
+        let third = scan(&e, &e.cfg.roots, true, false);
+        assert!(exclusion::is_excluded(&home.join("a/node_modules")) && exclusion::is_excluded(&home.join("f/node_modules")));
+        assert_eq!(third.count(Action::Excluded) + third.count(Action::AlreadyExcluded), 5);
+        assert!(third.records.iter().any(|r| r.action == Action::Excluded && r.path == home.join("f/node_modules")));
     }
 
     #[test]

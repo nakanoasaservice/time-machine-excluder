@@ -34,11 +34,8 @@ impl Report {
 fn exclusion_round_trip() -> Result<(), String> {
     let dir = env::temp_dir().join(format!("daneel-doctor-{}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let result = exclusion::exclude(&dir, "doctor")
-        .and_then(|()| exclusion::include(&dir))
-        .map_err(|e| e.to_string())
-        .and_then(|()| if exclusion::is_excluded(&dir) { Err("the attribute could not be cleared again".into()) } else { Ok(()) });
-    let _ = fs::remove_dir(&dir);
+    let result = exclusion::self_test(&dir).map_err(|e| format!("{e:#}"));
+    let _ = fs::remove_dir_all(&dir);
     result
 }
 
@@ -82,7 +79,7 @@ pub fn run(config: Option<&Path>) -> ExitCode {
         }
     }
     // The folders macOS privacy protection guards, when they are in scope.
-    for name in ["Desktop", "Documents", "Downloads"] {
+    for name in crate::config::PROMPTED {
         let dir = cfg.home.join(name);
         let in_scope = cfg.roots.iter().any(|root| dir.starts_with(root)) && !cfg.is_skipped(&dir);
         if in_scope && dir.is_dir() && readable(&dir).is_err() {

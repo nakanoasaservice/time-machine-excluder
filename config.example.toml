@@ -4,7 +4,10 @@
 # Directories to scan and watch. Paths may start with ~/.
 roots = ["~"]
 
-# Directories never entered. ~/Library and ~/.Trash are always skipped.
+# Directories never entered. ~/Library, ~/.Trash, ~/Music, ~/Pictures and
+# ~/Movies are always skipped (unless a root points inside one of them).
+# The background agent makes macOS ask about ~/Desktop, ~/Documents and
+# ~/Downloads; list them here if you would rather not be asked.
 skip = []
 
 # Never exclude these (and nothing below them). Absolute paths, ~/ paths,

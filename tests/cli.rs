@@ -256,7 +256,11 @@ struct Agent {
 
 impl Agent {
     fn start(s: &Sandbox) -> Agent {
-        let mut child = s.command(&["watch"]).stderr(Stdio::piped()).spawn().unwrap();
+        Agent::spawn(s.command(&["watch"]))
+    }
+
+    fn spawn(mut watch: Command) -> Agent {
+        let mut child = watch.stderr(Stdio::piped()).spawn().unwrap();
         let stderr = BufReader::new(child.stderr.take().unwrap());
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
@@ -369,4 +373,29 @@ fn watch_picks_up_a_project_once_it_becomes_a_repository() {
     // From here on it behaves like any project.
     s.dir("app/.next");
     eventually(".next is excluded", || s.excluded("app/.next"));
+}
+
+#[test]
+fn watch_reads_folders_macos_asks_about_on_their_own() {
+    // With HOME pointing at the sandbox, its Documents folder is one macOS would
+    // show a permission dialog for, and Pictures one that is never entered.
+    let s = Sandbox::new(PLAIN_DIRS);
+    for project in ["code/app", "Documents/site", "Pictures/shoot"] {
+        s.file(&format!("{project}/package.json"), "{}");
+        s.dir(&format!("{project}/node_modules"));
+    }
+    let mut watch = s.command(&["watch"]);
+    watch.env("HOME", &s.root);
+    let agent = Agent::spawn(watch);
+    assert!(s.excluded("code/app/node_modules"), "done before the agent reports it is watching");
+
+    let summary = agent.wait_for_log("scan of ~/Documents");
+    assert!(summary.contains("1 excluded"), "{summary}");
+    assert!(s.excluded("Documents/site/node_modules"));
+    assert!(!s.excluded("Pictures/shoot/node_modules"), "media folders are left alone");
+
+    // Once it has been read, the folder is watched like any other.
+    s.file("Documents/blog/package.json", "{}");
+    s.dir("Documents/blog/node_modules");
+    eventually("a new project in Documents is handled", || s.excluded("Documents/blog/node_modules"));
 }

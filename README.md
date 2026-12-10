@@ -65,7 +65,7 @@ Optional. `~/.config/daneel/config.toml` (or `--config FILE`, or `$DANEEL_CONFIG
 
 ```toml
 roots = ["~/code", "/Volumes/Work"]     # default: ["~"]
-skip  = ["~/Movies"]                     # never entered (~/Library and ~/.Trash always are)
+skip  = ["~/Downloads"]                  # never entered, in addition to the built-in list below
 keep  = ["~/code/legacy", "**/fixtures/node_modules"]
 
 repos_only   = true    # rules apply only inside git repositories
@@ -85,6 +85,8 @@ sentinels = ["codegen.yml"]
 
 Unknown keys and unknown rule ids are errors, not silently ignored.
 
+Five folders in your home directory are never entered: `~/Library` and `~/.Trash` (busy, and mostly excluded by Time Machine itself), and `~/Music`, `~/Pictures` and `~/Movies` (they hold the Photos, Music and TV libraries, and reading those would make macOS ask for access to your photos and media). Naming a root inside one of them turns that one off.
+
 ## The background agent
 
 `daneel service install` writes `~/Library/LaunchAgents/daneel.agent.plist` and starts `daneel watch` at low priority. It logs to `~/Library/Logs/daneel.log`. The agent:
@@ -93,7 +95,9 @@ Unknown keys and unknown rule ids are errors, not silently ignored.
 2. reacts when a rule-named directory, a sentinel file, a `CACHEDIR.TAG` or a `.git` appears;
 3. rescans a subtree when FSEvents reports dropped events, and everything once a day as a safety net.
 
-macOS keeps background programs out of Desktop, Documents and Downloads. If you keep projects there, grant the daneel binary Full Disk Access (System Settings › Privacy & Security). The agent's log names every folder it could not read; `daneel doctor` checks the same from your terminal.
+**Permission dialogs.** The first time the agent runs, macOS asks whether "daneel" may access Desktop, Documents and Downloads, one dialog each. Allow the ones where you keep projects. The agent reads those three folders apart from everything else, so the rest of your home directory is scanned and watched while the dialogs are still open, and a folder you decline is simply left alone (the log says so). Add them to `skip` if you would rather not be asked.
+
+macOS ties the permission to the exact binary. Until daneel ships as a signed release, every new build counts as a new program and is asked about again.
 
 Install the binary somewhere permanent before `service install`: the agent runs the exact path it was installed from.
 
@@ -111,8 +115,8 @@ daneel leaves nothing else behind: no cache, no state files.
 - **Existing backups do not shrink.** An exclusion only affects future backups.
 - **Local APFS snapshots ignore exclusions.** They capture the whole volume; no tool can change that.
 - **Not yet verified against a real backup.** Exclusions are confirmed with `tmutil isexcluded`, not by inspecting a completed Time Machine backup.
-- **Background access to protected folders is untested.** The Full Disk Access path described above follows how macOS treats launchd agents, but has not been exercised end to end.
-- **Unsigned binary.** Without a Developer ID signature, macOS may ask for Full Disk Access again after an upgrade.
+- **Unsigned binary.** Without a Developer ID signature, macOS shows its permission dialogs again after every upgrade.
+- **A directory replaced within milliseconds.** The macOS API applies an exclusion a second time, by path, a few milliseconds after the call returns. If a just-excluded directory is swapped for another one at the same path in that instant, the new one is excluded too, without daneel's provenance mark (so `undo --all` leaves it alone).
 - **Spotlight and iCloud Drive are out of scope** for now.
 
 ## Building

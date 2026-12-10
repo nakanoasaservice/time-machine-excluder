@@ -32,9 +32,16 @@ const BUILTIN_CACHES: &[&str] = &[
     "go/pkg/mod",
 ];
 
-/// Never entered, never touched. `~/Library` is mostly excluded by Time Machine
-/// itself and is far too busy to be worth walking or watching.
-const BUILTIN_SKIP: &[&str] = &["Library", ".Trash"];
+/// Never entered, never touched, unless a root points inside one of them.
+/// `~/Library` is mostly excluded by Time Machine itself and far too busy to be
+/// worth walking or watching. The media folders hold the Photos, Music and TV
+/// libraries: reading those makes macOS ask for access to the user's photos and
+/// media, which a tool for build directories has no business requesting.
+const BUILTIN_SKIP: &[&str] = &["Library", ".Trash", "Music", "Pictures", "Movies"];
+
+/// Folders (relative to the home directory) that macOS guards with a permission
+/// dialog the first time a background program reads them.
+pub const PROMPTED: &[&str] = &["Desktop", "Documents", "Downloads"];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -150,7 +157,8 @@ impl Config {
             }
         }
 
-        let mut skip: Vec<PathBuf> = BUILTIN_SKIP.iter().map(|s| home.join(s)).collect();
+        // Naming a root inside a built-in skip directory is a request to go there.
+        let mut skip: Vec<PathBuf> = BUILTIN_SKIP.iter().map(|s| home.join(s)).filter(|s| !roots.iter().any(|r| r.starts_with(s))).collect();
         for s in &raw.skip {
             skip.push(canonical_or_same(expand(s, home, "skip")?));
         }
@@ -215,6 +223,22 @@ impl Config {
         self.cache_set.contains(path)
     }
 
+    /// Directories whose first read can block on a macOS permission dialog when
+    /// daneel runs in the background: Desktop, Documents and Downloads inside a
+    /// root, a root inside one of those, and roots on other volumes.
+    pub fn permission_gates(&self) -> Vec<PathBuf> {
+        let prompted: Vec<PathBuf> = PROMPTED.iter().map(|p| self.home.join(p)).collect();
+        let mut gates = Vec::new();
+        for root in &self.roots {
+            if root.starts_with("/Volumes") || prompted.iter().any(|p| root.starts_with(p)) {
+                gates.push(root.clone());
+            } else {
+                gates.extend(prompted.iter().filter(|p| p.starts_with(root) && p.is_dir() && !self.is_skipped(p)).cloned());
+            }
+        }
+        gates
+    }
+
     /// Shorten a path under the home directory to `~/...` for display.
     pub fn display(&self, path: &Path) -> String {
         match path.strip_prefix(&self.home) {
@@ -241,6 +265,8 @@ mod tests {
         assert_eq!(c.roots, vec![home.clone()]);
         assert!(c.is_skip_dir(&home.join("Library")));
         assert!(c.is_skipped(&home.join("Library/Caches/x")));
+        assert!(c.is_skipped(&home.join("Pictures/Photos Library.photoslibrary")), "media libraries are never entered");
+        assert!(c.permission_gates().is_empty(), "no Desktop, Documents or Downloads here");
         assert!(!c.is_skipped(&home.join("code")));
         assert!(c.repos_only && c.keep_tracked);
         assert!(c.caches.is_empty());
@@ -275,6 +301,25 @@ mod tests {
         assert!(c.is_cache_path(&home.join("my-cache")));
         assert!(c.is_cache_path(&home.join(".npm/_cacache")));
         assert_eq!(c.display(&home.join("code/app")), "~/code/app");
+    }
+
+    #[test]
+    fn folders_macos_asks_about_are_permission_gates() {
+        let t = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(t.path()).unwrap();
+        for dir in ["Desktop", "Documents/work", "Downloads", "Movies/edit", "code"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let gates = |text: &str| parse(text, &home).unwrap().permission_gates();
+        assert_eq!(gates(""), ["Desktop", "Documents", "Downloads"].map(|d| home.join(d)));
+        assert_eq!(gates(r#"skip = ["~/Downloads"]"#), ["Desktop", "Documents"].map(|d| home.join(d)));
+        assert_eq!(gates(r#"roots = ["~/code", "~/Documents/work"]"#), [home.join("Documents/work")], "a root inside one is a gate itself");
+        assert!(gates(r#"roots = ["~/code"]"#).is_empty());
+
+        // A root inside a built-in skip directory turns that skip off.
+        let c = parse(r#"roots = ["~", "~/Movies/edit"]"#, &home).unwrap();
+        assert!(!c.is_skipped(&home.join("Movies/edit")) && c.is_skipped(&home.join("Music")));
+        assert_eq!(c.roots, vec![home.clone()]);
     }
 
     #[test]

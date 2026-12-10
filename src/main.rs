@@ -368,7 +368,7 @@ fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool) -> Res
 
     if all {
         warn_roots(cfg);
-        if !dry_run && service::is_loaded() {
+        if !dry_run && service::is_watching(&cfg.path) {
             bail!("the background agent is running and would exclude everything again; run `daneel service uninstall` first");
         }
         let fp = scan::footprint(engine, &cfg.roots);
