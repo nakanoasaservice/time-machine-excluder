@@ -6,8 +6,6 @@ Keeps dependency and build directories (`node_modules`, `target`, `.venv`, `.nex
 - **Stateless.** An exclusion is an extended attribute on the directory itself. There is no database.
 - **Git-aware.** Rules apply inside git repositories, and a directory holding tracked files (a committed `vendor/`) is never excluded. Start tracking files in an excluded directory and it is put back.
 
-Status: early, and not yet verified against a real Time Machine backup. See [Limitations](#limitations).
-
 ## Setup
 
 [SETUP.md](SETUP.md) is the complete procedure, written so that an AI assistant can carry it out: hand one the link to this repository and ask it to set the tool up.
@@ -115,7 +113,6 @@ time-machine-excluder undo --all           # only what the program itself exclud
 
 - Existing backups do not shrink; only future ones are affected.
 - Local APFS snapshots ignore exclusions.
-- Exclusions are confirmed with `tmutil isexcluded`, not yet by inspecting a completed backup.
 - If a just-excluded directory is replaced by another at the same path within milliseconds, macOS excludes the new one too, and `undo --all` does not know it.
 - Spotlight and iCloud Drive are out of scope.
 

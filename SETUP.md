@@ -78,8 +78,7 @@ time-machine-excluder list --mine --sizes | grep 'excluded director'
 - which folders are covered, how many directories were excluded and how much space that keeps out of future backups (existing backups do not shrink);
 - the config is `~/.config/time-machine-excluder/config.toml`; the agent picks up changes by itself;
 - undo one directory with `time-machine-excluder undo <dir>`; undo everything by stopping the agent (`brew services stop time-machine-excluder` or `time-machine-excluder service uninstall`), then `time-machine-excluder undo --all`;
-- after `brew upgrade`: `brew services restart time-machine-excluder`;
-- the tool is young and not yet verified against a real backup (README, "Limitations").
+- after `brew upgrade`: `brew services restart time-machine-excluder`.
 
 ## With Home Manager
 
