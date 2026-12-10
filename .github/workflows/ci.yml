@@ -1,13 +1,9 @@
 name: CI
 
-# macOS runners can take a long time to come free, so a change that touches
-# nothing but documents does not wait for one.
 on:
   push:
-    branches: [main, master]
-    paths-ignore: ["**.md", "LICENSE"]
+    branches: [main]
   pull_request:
-    paths-ignore: ["**.md", "LICENSE"]
 
 permissions:
   contents: read
@@ -17,7 +13,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # macOS runners can take a long time to come free, so the tests wait for one
+  # only when something other than documents has changed. This job decides,
+  # on a Linux runner and from the API, without checking anything out.
+  changes:
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
+          else
+            # A push that cannot be compared (a new branch) counts as code.
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$AFTER" --jq '.files[].filename') || files=unknown
+          fi
+          echo "$files"
+          if echo "$files" | grep -qvE '(\.md|^LICENSE)$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     # The tests set extended attributes, listen to FSEvents and run git, so
     # they need a real Mac.
     runs-on: macos-latest
@@ -37,3 +66,35 @@ jobs:
         run: nix develop --command cargo test --locked
       - name: Package
         run: nix build --print-build-logs
+
+  # The one status the ruleset on main requires. It reports for every pull
+  # request, whether the tests ran or were not needed.
+  check:
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-slim
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "changes: $CHANGES, test: $TEST"
+          [ "$CHANGES" = success ] && { [ "$TEST" = success ] || [ "$TEST" = skipped ]; }
+
+  # No macOS runner coming free fails the job without running it. That is
+  # GitHub's trouble, not the change's: rerun.yml starts the job again.
+  retry:
+    needs: test
+    if: failure() && fromJSON(github.run_attempt) < 4
+    runs-on: ubuntu-slim
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          job=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name == "test") | .id')
+          if gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q 'not acquired by Runner'; then
+            gh workflow run rerun.yml -f run_id="$GITHUB_RUN_ID"
+          fi

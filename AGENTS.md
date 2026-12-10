@@ -20,4 +20,5 @@ nix build
 - Every decision goes through `src/engine.rs`.
 - English throughout. A new config key also goes into `config.example.toml` and the README.
 - A new command also takes `--json`: its result alone on standard output, messages on standard error.
-- A release is the tag `v<version>`, matching `Cargo.toml`; `release.yml` publishes the archive the Homebrew formula in `nakanoasaservice/homebrew-tap` downloads.
+- A release is the tag `v<version>`, matching `Cargo.toml`. `release.yml` does the rest, the Homebrew formula in `nakanoasaservice/homebrew-tap` included; `gh workflow run release.yml` rehearses it without publishing.
+- Dependabot's pull requests merge themselves once the required check passes (`dependabot-auto-merge.yml`), except majors of crates.

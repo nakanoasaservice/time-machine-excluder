@@ -1,0 +1,48 @@
+# Dependency updates, once a week. Patch and minor updates come as one pull
+# request per ecosystem, and dependabot-auto-merge.yml merges them when the
+# required check has passed, as it does majors of GitHub Actions and nixpkgs.
+# Other majors wait for a person. `cooldown` skips versions published in the
+# last few days (broken releases, hijacked packages); security updates are
+# not delayed.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "Asia/Tokyo"
+    cooldown:
+      default-days: 3
+      semver-major-days: 14
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "Asia/Tokyo"
+    cooldown:
+      default-days: 3
+      semver-major-days: 14
+    groups:
+      actions-minor-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "nix"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "Asia/Tokyo"
+    cooldown:
+      default-days: 3
+    groups:
+      nix:
+        patterns: ["*"]

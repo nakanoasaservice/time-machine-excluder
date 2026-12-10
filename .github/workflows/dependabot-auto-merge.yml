@@ -1,0 +1,40 @@
+name: Dependabot auto-merge
+
+# pull_request, not pull_request_target: a run Dependabot starts gets the
+# write permissions listed below, and this workflow checks out no code.
+on:
+  pull_request:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-slim
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # update-type is the largest update in the pull request. Merged without
+      # a person: patch and minor updates; majors of GitHub Actions, whose
+      # jobs run on the pull request itself; and nixpkgs, which is a commit
+      # rather than a version and is reported as a major every time.
+      # The merge happens once the check the ruleset on main requires passes.
+      - name: Enable auto-merge
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
+          (steps.metadata.outputs.update-type == 'version-update:semver-major' &&
+           steps.metadata.outputs.package-ecosystem == 'github_actions') ||
+          (steps.metadata.outputs.package-ecosystem == 'nix' &&
+           steps.metadata.outputs.dependency-names == 'nixpkgs')
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
