@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
-use std::{env, fs};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
@@ -48,6 +49,27 @@ fn loaded() -> Option<String> {
 
 pub fn is_loaded() -> bool {
     loaded().is_some()
+}
+
+/// `launchctl bootout` can return before launchd has let go of the agent (it
+/// may even report "Operation now in progress"), and a `bootstrap` in that
+/// moment fails with "Input/output error", which would leave no agent running
+/// at all. So stopping waits for the old agent to be gone, and starting is
+/// tried again, for up to this long each.
+const RESTART_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Stop the loaded agent and wait until launchd no longer knows it.
+fn unload() -> Result<()> {
+    let out = launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
+    let deadline = Instant::now() + RESTART_PATIENCE;
+    while is_loaded() {
+        if Instant::now() >= deadline {
+            let said = String::from_utf8_lossy(&out.stderr);
+            bail!("launchd has not stopped the running agent ({})", if said.trim().is_empty() { "it is still loaded" } else { said.trim() });
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// Is the agent running, and reading the configuration at `config`?
@@ -132,12 +154,26 @@ fn install(config: Option<&Path>) -> Result<()> {
     }
     fs::write(&plist_path, plist(&program, config.as_deref(), &log)).with_context(|| format!("cannot write {}", plist_path.display()))?;
 
-    if is_loaded() {
-        launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
+    let replacing = is_loaded();
+    if replacing {
+        unload()?;
     }
-    let out = launchctl(&["bootstrap", &domain(), &plist_path.to_string_lossy()])?;
+    let deadline = Instant::now() + RESTART_PATIENCE;
+    let out = loop {
+        let out = launchctl(&["bootstrap", &domain(), &plist_path.to_string_lossy()])?;
+        // Only a start right after a stop is worth a second try.
+        if out.status.success() || !replacing || Instant::now() >= deadline {
+            break out;
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
     if !out.status.success() {
-        bail!("launchctl bootstrap failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.lines().next().unwrap_or("").trim();
+        if replacing {
+            bail!("launchctl bootstrap failed: {said}\nThe previous agent has been stopped, so none is running now. Run `daneel service install` again.");
+        }
+        bail!("launchctl bootstrap failed: {said}");
     }
     println!("Agent installed and started.\n  program  {}\n  launchd  {}\n  log      {}", program.display(), plist_path.display(), log.display());
     if program.components().any(|c| c.as_os_str() == "target") {
@@ -158,10 +194,7 @@ fn install(config: Option<&Path>) -> Result<()> {
 fn uninstall() -> Result<()> {
     let plist_path = plist_path()?;
     if is_loaded() {
-        let out = launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
-        if !out.status.success() {
-            bail!("launchctl bootout failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
+        unload()?;
     }
     match fs::remove_file(&plist_path) {
         Ok(()) => println!("Agent stopped and removed. Existing exclusions stay in place; `daneel undo --all` removes them."),
