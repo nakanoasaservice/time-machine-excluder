@@ -1,9 +1,9 @@
 name: Release
 
 # Pushing a tag like v0.1.0 builds the program for both kinds of Mac and
-# publishes the archives with a release, which is where the Homebrew formula
-# downloads them from. Started by hand, it builds the same archives and keeps
-# them with the run, without publishing anything.
+# publishes the archive with a release, which is where the Homebrew formula
+# downloads it from. Started by hand, it builds the same archive and keeps
+# it with the run, without publishing anything.
 on:
   push:
     tags: ["v*"]
@@ -35,25 +35,28 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
           rustup default stable
           cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-      - name: Pack one archive for each
+      # One binary for both, so that there is one archive to download whatever
+      # the Mac. Joining them leaves the Intel half unsigned, hence the
+      # signature: ad hoc, as the linker's was.
+      - name: Join the two into one binary and pack it
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          mkdir dist
-          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:amd64; do
-            target=${pair%%:*}
-            arch=${pair##*:}
-            stage=$(mktemp -d)
-            cp "target/$target/release/time-machine-excluder" LICENSE README.md "$stage/"
-            tar -czf "dist/time-machine-excluder_${VERSION}_darwin_${arch}.tar.gz" -C "$stage" time-machine-excluder LICENSE README.md
-          done
-          target/aarch64-apple-darwin/release/time-machine-excluder --version
+          mkdir dist stage
+          lipo -create -output stage/time-machine-excluder \
+            target/aarch64-apple-darwin/release/time-machine-excluder \
+            target/x86_64-apple-darwin/release/time-machine-excluder
+          codesign --force --sign - stage/time-machine-excluder
+          lipo -archs stage/time-machine-excluder
+          stage/time-machine-excluder --version
+          cp LICENSE README.md stage/
+          tar -czf "dist/time-machine-excluder_${VERSION}_darwin_universal.tar.gz" -C stage time-machine-excluder LICENSE README.md
           shasum -a 256 dist/*
-      - name: Keep the archives with this run
+      - name: Keep the archive with this run
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
-          name: archives
+          name: archive
           path: dist/
       - name: Publish the release
         if: github.ref_type == 'tag'
