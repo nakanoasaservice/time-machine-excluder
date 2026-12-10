@@ -482,6 +482,48 @@ fn watch_reads_folders_macos_asks_about_on_their_own() {
 }
 
 #[test]
+fn watch_starts_over_with_a_changed_config() {
+    let s = Sandbox::new(PLAIN_DIRS);
+    for project in ["legacy/app", "web"] {
+        s.file(&format!("{project}/package.json"), "{}");
+        s.dir(&format!("{project}/node_modules"));
+    }
+    let agent = Agent::start(&s);
+    assert!(s.excluded("legacy/app/node_modules") && s.excluded("web/node_modules"));
+    let original = fs::read_to_string(&s.config).unwrap();
+    let restarted = |agent: &Agent| {
+        agent.wait_for_log("the config has changed: starting over with it");
+        agent.wait_for_log("watching");
+    };
+
+    // Saved again without a change: nothing to do (counted at the end).
+    fs::write(&s.config, &original).unwrap();
+
+    // One project is to be backed up whole from now on.
+    fs::write(&s.config, format!("{original}keep = [{:?}]\n", s.root.join("legacy").to_str().unwrap())).unwrap();
+    restarted(&agent);
+    assert!(!s.excluded("legacy/app/node_modules"), "the scan it starts with puts back what the pattern covers");
+    assert!(s.excluded("web/node_modules"));
+
+    // A config with a mistake in it is reported, and the agent carries on as it was.
+    fs::write(&s.config, "rootz = 1\n").unwrap();
+    agent.wait_for_log("carrying on with the previous one");
+    agent.wait_for_log("rootz");
+    for project in ["legacy/new", "api"] {
+        s.file(&format!("{project}/package.json"), "{}");
+        s.dir(&format!("{project}/node_modules"));
+    }
+    agent.eventually("a new project is still handled", || s.excluded("api/node_modules"));
+    assert!(!s.excluded("legacy/new/node_modules"), "and the pattern still holds");
+
+    // The pattern is taken out again.
+    fs::write(&s.config, &original).unwrap();
+    restarted(&agent);
+    assert!(s.excluded("legacy/app/node_modules") && s.excluded("legacy/new/node_modules"));
+    assert_eq!(agent.log().matches("starting over").count(), 2, "{}", agent.log());
+}
+
+#[test]
 fn watch_puts_a_directory_back_once_git_tracks_it() {
     let s = Sandbox::new("");
     s.file("svc/go.mod", "module svc\n");

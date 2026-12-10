@@ -113,7 +113,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let load = || Config::load(cli.config.as_deref()).map(Engine::new);
     match cli.command {
         Cmd::Scan { paths, dry_run, verbose, json } => cmd_scan(&load()?, &paths, dry_run, verbose, json),
-        Cmd::Watch { rescan_hours, dry_run } => watch::run(load()?, rescan_hours, dry_run).map(|()| ExitCode::SUCCESS),
+        Cmd::Watch { rescan_hours, dry_run } => watch::run(load()?, cli.config.as_deref(), rescan_hours, dry_run).map(|()| ExitCode::SUCCESS),
         Cmd::Why { path, json } => cmd_why(&load()?, &path, json),
         Cmd::List { mine, sizes, json } => cmd_list(&load()?, mine, sizes, json),
         Cmd::Exclude { paths } => cmd_exclude(&load()?, &paths),

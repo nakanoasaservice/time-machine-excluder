@@ -89,7 +89,7 @@ sentinels = ["codegen.yml"]
 
 Unknown keys and unknown rule ids are errors, not silently ignored.
 
-The background agent reads the config once, when it starts, and goes by that until it is restarted. After changing the config, run `time-machine-excluder service install` again: the scan the agent starts with applies the change, which includes lifting the exclusions a new `keep` pattern covers.
+The background agent notices when the config file changes and starts over with the new settings a second later. The scan it starts with applies them, which includes lifting the exclusions a new `keep` pattern covers. If the file has a mistake in it, the agent says so in its log and carries on with the settings it had.
 
 If your projects live in a few folders, name them in `roots`. Scans get several times cheaper, and with Desktop, Documents and Downloads out of scope macOS has nothing to ask the background agent about.
 
@@ -102,7 +102,8 @@ Five folders in your home directory are never entered: `~/Library` and `~/.Trash
 1. starts listening for events, then runs one full scan;
 2. reacts when a rule-named directory, a sentinel file, a `CACHEDIR.TAG` or a `.git` appears;
 3. asks git again about a repository's directories when its index changes (see [above](#how-a-directory-gets-excluded));
-4. rescans when FSEvents reports dropped events, and everything once a day as a safety net.
+4. rescans when FSEvents reports dropped events, and everything once a day as a safety net;
+5. starts over when its config file changes (see [Configuration](#configuration)).
 
 **What it costs.** Measured under launchd on a 10-core Apple Silicon Mac watching a whole home directory (16,000 directories outside `~/Library`): no CPU at all while nothing changes, about 10 MB of memory, and 0.03 s of CPU for an `npm install` of 11,000 files. Creating or deleting some 20,000 files at once overflows FSEvents' buffers; the agent waits for the burst to end and rescans once, which takes 2 to 3 s of low-priority CPU for a whole home directory and well under a second when `roots` names only your project folders.
 

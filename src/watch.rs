@@ -15,11 +15,18 @@
 //! ask the user for permission, and the read blocks until the dialog is
 //! answered. Those folders are "permission gates": each is read on a thread of
 //! its own, so an unanswered dialog never holds up the rest (see [`Gate`]).
+//!
+//! The config file is watched as well. When it changes, the agent starts over
+//! from the top (see [`start_over`]) rather than work out what the change means
+//! for everything it has in its head.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, OsStr, c_char, c_void};
+use std::env;
+use std::ffi::{CStr, OsStr, OsString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr::NonNull;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
@@ -37,6 +44,7 @@ use objc2_core_services::{
     kFSEventStreamEventFlagUserDropped,
 };
 
+use crate::config::Config;
 use crate::engine::{Action, Engine, KeepWhy, Record, Verdict};
 use crate::exclusion;
 use crate::git::Git;
@@ -61,6 +69,9 @@ const GATE_PATIENCE: Duration = Duration::from_secs(3);
 const RESCAN_QUIET: Duration = Duration::from_secs(2);
 /// ... or this long after the first one, if they keep coming.
 const RESCAN_MAX_WAIT: Duration = Duration::from_secs(30);
+/// The config file is read this long after it was last touched: an editor
+/// may save in several steps.
+const CONFIG_QUIET: Duration = Duration::from_secs(1);
 
 /// When to act on a burst that began at `first` and was last heard from at `now`.
 /// (Git has bursts too: a rebase replaces the index once per commit.)
@@ -91,6 +102,8 @@ enum Input {
     Fs(Msg),
     /// The scan of a permission gate came back.
     Gate(PathBuf, ScanReport),
+    /// Something happened to the config file, or to one named like it nearby.
+    Config,
 }
 
 /// A directory macOS may guard with a permission dialog (see
@@ -205,8 +218,53 @@ fn triage(engine: &Engine, path: &Path, flags: u32) -> Option<Msg> {
     }
 }
 
+/// Where a change to the config file at `path` shows up: in the directory the
+/// path names, and, if that is a symbolic link (dotfile managers like those),
+/// in the one that holds the file it leads to. Returns those directories, and
+/// what the file is called in them.
+fn config_whereabouts(path: &Path) -> (Vec<PathBuf>, Vec<OsString>) {
+    let (mut dirs, mut names) = (Vec::new(), Vec::new());
+    for spelling in [Some(path.to_path_buf()), std::fs::canonicalize(path).ok()].into_iter().flatten() {
+        if let (Some(dir), Some(name)) = (spelling.parent(), spelling.file_name()) {
+            if !dirs.iter().any(|known| known == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+            if !names.iter().any(|known| known == name) {
+                names.push(name.to_os_string());
+            }
+        }
+    }
+    (dirs, names)
+}
+
+/// Has the config changed since `cfg` was read, into one the agent can run by?
+/// `Err` says why it cannot.
+fn config_changed(cfg: &Config, explicit: Option<&Path>) -> Result<bool, String> {
+    match Config::load(explicit) {
+        Ok(today) if cfg.is_current(&today) => Ok(false),
+        Ok(today) if today.roots.is_empty() => Err("none of the configured roots exist".into()),
+        Ok(_) => Ok(true),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// Run the program afresh, with the arguments it was started with, in place
+/// of this process: same pid, same log, and nothing left of what was decided
+/// under the old config. Returns only if that failed, with the reason.
+fn start_over() -> String {
+    let program = match env::current_exe() {
+        Ok(program) => program,
+        Err(e) => return format!("the program cannot find itself: {e}"),
+    };
+    let failure = Command::new(&program).args(env::args_os().skip(1)).exec();
+    format!("{} could not be started: {failure}", program.display())
+}
+
+/// What an event (its path and flags) means to the main loop, if anything.
+type Sift = dyn Fn(&Path, u32) -> Option<Input> + Send + Sync;
+
 struct Context {
-    engine: &'static Engine,
+    sift: Box<Sift>,
     tx: Sender<Input>,
 }
 
@@ -225,33 +283,40 @@ unsafe extern "C-unwind" fn on_events(
     for i in 0..count {
         let (path, flags) = unsafe { (CStr::from_ptr(*paths.add(i)), *flags.as_ptr().add(i)) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
-        if let Some(msg) = triage(ctx.engine, path, flags) {
-            let _ = ctx.tx.send(Input::Fs(msg));
+        if let Some(input) = (ctx.sift)(path, flags) {
+            let _ = ctx.tx.send(input);
         }
     }
 }
 
-fn start_stream(engine: &'static Engine, tx: Sender<Input>) -> Result<FSEventStreamRef> {
-    let cfg = &engine.cfg;
-    let cf_paths = |paths: &mut dyn Iterator<Item = &PathBuf>| {
-        let strings: Vec<_> = paths.map(|p| CFString::from_str(&p.to_string_lossy())).collect();
+/// Listen for events below `paths`, except below `skipped`, and send on what
+/// `sift` makes of each.
+fn start_stream(
+    paths: &[PathBuf],
+    skipped: &[PathBuf],
+    sift: impl Fn(&Path, u32) -> Option<Input> + Send + Sync + 'static,
+    tx: Sender<Input>,
+) -> Result<FSEventStreamRef> {
+    let cf_paths = |paths: &[PathBuf]| {
+        let strings: Vec<_> = paths.iter().map(|p| CFString::from_str(&p.to_string_lossy())).collect();
         let refs: Vec<&CFString> = strings.iter().map(|s| &**s).collect();
         CFArray::from_objects(&refs)
     };
-    let roots = cf_paths(&mut cfg.roots.iter());
-    let skipped = cf_paths(&mut cfg.skip.iter().filter(|s| cfg.roots.iter().any(|r| s.starts_with(r))).take(MAX_EXCLUSION_PATHS));
+    let (paths, skipped) = (cf_paths(paths), (!skipped.is_empty()).then(|| cf_paths(skipped)));
 
-    let ctx = Box::leak(Box::new(Context { engine, tx }));
+    let ctx = Box::leak(Box::new(Context { sift: Box::new(sift), tx }));
     let mut context = FSEventStreamContext { version: 0, info: (ctx as *mut Context).cast(), retain: None, release: None, copyDescription: None };
     let flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagIgnoreSelf;
     // SAFETY: the callback matches the non-CFTypes signature, the context outlives
     // the stream (it is leaked), and the arrays hold CFStrings as required.
     unsafe {
-        let stream = FSEventStreamCreate(None, Some(on_events), &mut context, roots.as_opaque(), SINCE_NOW, LATENCY, flags);
+        let stream = FSEventStreamCreate(None, Some(on_events), &mut context, paths.as_opaque(), SINCE_NOW, LATENCY, flags);
         if stream.is_null() {
             bail!("FSEventStreamCreate failed");
         }
-        FSEventStreamSetExclusionPaths(stream, skipped.as_opaque());
+        if let Some(skipped) = &skipped {
+            FSEventStreamSetExclusionPaths(stream, skipped.as_opaque());
+        }
         let queue = DispatchQueue::new("time-machine-excluder.fsevents", DispatchQueueAttr::SERIAL);
         FSEventStreamSetDispatchQueue(stream, Some(&queue));
         std::mem::forget(queue); // lives as long as the process
@@ -649,7 +714,9 @@ impl Watcher {
     }
 }
 
-pub fn run(mut engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
+/// `explicit` is the config file the command line named, if it named one:
+/// where [`Config::load`] is to look for a newer config.
+pub fn run(mut engine: Engine, explicit: Option<&Path>, rescan_hours: u64, dry_run: bool) -> Result<()> {
     engine.walk_threads = engine.walk_threads.min(WALK_THREADS);
     // The engine is shared with the FSEvents callback for the life of the process.
     let engine: &'static Engine = Box::leak(Box::new(engine));
@@ -663,7 +730,12 @@ pub fn run(mut engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
 
     // Start listening first, so nothing created during the initial scan is missed.
     let (tx, rx) = mpsc::channel();
-    start_stream(engine, tx.clone())?;
+    let skipped: Vec<PathBuf> = cfg.skip.iter().filter(|s| cfg.roots.iter().any(|r| s.starts_with(r))).take(MAX_EXCLUSION_PATHS).cloned().collect();
+    start_stream(&cfg.roots, &skipped, move |path, flags| triage(engine, path, flags).map(Input::Fs), tx.clone())?;
+    // The config file has a stream to itself: it need not lie below a root.
+    let (beside_config, config_names) = config_whereabouts(&cfg.path);
+    let is_config = move |path: &Path, _| path.file_name().is_some_and(|name| config_names.iter().any(|known| known == name)).then_some(Input::Config);
+    start_stream(&beside_config, &[], is_config, tx.clone())?;
     if dry_run {
         log("dry run: nothing will be changed");
     }
@@ -674,11 +746,35 @@ pub fn run(mut engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
     let interval = Duration::from_secs(rescan_hours.max(1) * 3600);
     let mut next_scan = Instant::now() + interval;
     let mut patience = Some(Instant::now() + GATE_PATIENCE);
+    // When to read the config file again, and why the config it held last
+    // time was not taken up (said once, not at every look).
+    let mut config_due: Option<Instant> = None;
+    let mut refused: Option<String> = None;
     loop {
         let now = Instant::now();
         if patience.is_some_and(|at| now >= at) {
             watcher.report_waiting();
             patience = None;
+        }
+        // Before the daily scan as well, in case a change went unreported.
+        if config_due.is_some_and(|at| now >= at) || now >= next_scan {
+            config_due = None;
+            let problem = match config_changed(cfg, explicit) {
+                Ok(false) => None,
+                Ok(true) => {
+                    log("the config has changed: starting over with it");
+                    Some(start_over())
+                }
+                Err(problem) => Some(problem),
+            };
+            if let Some(problem) = &problem
+                && refused.as_ref() != Some(problem)
+            {
+                // (A mistake in the file is reported over several lines, with the place it is in.)
+                let detail: String = problem.lines().map(|line| format!("\n    {line}")).collect();
+                log(format!("the config has changed, but cannot be used; carrying on with the previous one:{detail}"));
+            }
+            refused = problem;
         }
         if now >= next_scan {
             // Safety net: rebuild everything from the filesystem.
@@ -697,10 +793,12 @@ pub fn run(mut engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
         }
         watcher.run_due_retries(now);
         watcher.run_due_reviews(now);
-        let deadline = [patience, watcher.dropped.due, watcher.next_retry(), watcher.next_review()].into_iter().flatten().fold(next_scan, Instant::min);
+        let deadline =
+            [patience, config_due, watcher.dropped.due, watcher.next_retry(), watcher.next_review()].into_iter().flatten().fold(next_scan, Instant::min);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Input::Fs(msg)) => watcher.handle(msg),
             Ok(Input::Gate(gate, report)) => watcher.gate_scanned(gate, report),
+            Ok(Input::Config) => config_due = Some(Instant::now() + CONFIG_QUIET),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("the event stream closed unexpectedly"),
         }
@@ -975,6 +1073,52 @@ mod tests {
         w.handle(Msg::Dir(fresh.clone()));
         w.handle(Msg::Sentinel { parent: home.join("legacy/fresh"), name: "package.json".into() });
         assert!(!exclusion::is_excluded(&fresh));
+    }
+
+    #[test]
+    fn a_config_is_new_only_if_it_says_something_else_and_can_be_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (file, root) = (base.join("config.toml"), base.join("root"));
+        std::fs::create_dir(&root).unwrap();
+        let original = format!("roots = [{root:?}]\n");
+        let write = |text: &str| std::fs::write(&file, text).unwrap();
+        write(&original);
+        let cfg = Config::load(Some(&file)).unwrap();
+
+        assert_eq!(config_changed(&cfg, Some(&file)), Ok(false));
+        write(&original);
+        assert_eq!(config_changed(&cfg, Some(&file)), Ok(false), "saved again, saying the same");
+        write(&format!("{original}keep = [\"**/fixtures\"]\n"));
+        assert_eq!(config_changed(&cfg, Some(&file)), Ok(true));
+
+        // Nothing to go by: a slip of the keyboard, roots that are not there, no file at all.
+        write("rootz = 1\n");
+        assert!(config_changed(&cfg, Some(&file)).unwrap_err().contains("rootz"));
+        write("roots = [\"/nonexistent-root\"]\n");
+        assert_eq!(config_changed(&cfg, Some(&file)), Err("none of the configured roots exist".into()));
+        std::fs::remove_file(&file).unwrap();
+        assert!(config_changed(&cfg, Some(&file)).unwrap_err().contains("cannot read config"));
+    }
+
+    #[test]
+    fn the_config_is_looked_for_where_it_is_and_where_a_link_leads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (home, dotfiles) = (base.join("home/.config/time-machine-excluder"), base.join("dotfiles"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let (plain, linked) = (home.join("plain.toml"), home.join("config.toml"));
+        std::fs::write(&plain, "").unwrap();
+        std::fs::write(dotfiles.join("tme.toml"), "").unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("tme.toml"), &linked).unwrap();
+        let names = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
+
+        assert_eq!(config_whereabouts(&plain), (vec![home.clone()], names(&["plain.toml"])));
+        // A link can be pointed elsewhere, and the file behind it can be edited.
+        assert_eq!(config_whereabouts(&linked), (vec![home.clone(), dotfiles], names(&["config.toml", "tme.toml"])));
+        // No file yet: this is where it would appear.
+        assert_eq!(config_whereabouts(&home.join("later.toml")), (vec![home], names(&["later.toml"])));
     }
 
     #[test]

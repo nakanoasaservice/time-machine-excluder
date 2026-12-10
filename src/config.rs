@@ -75,6 +75,8 @@ pub struct Config {
     /// Where the config lives (whether or not the file exists).
     pub path: PathBuf,
     pub loaded_from_file: bool,
+    /// What the file said when it was read (nothing, without a file).
+    text: String,
     pub home: PathBuf,
     /// Existing, canonical, non-overlapping directories to scan and watch.
     pub roots: Vec<PathBuf>,
@@ -184,6 +186,7 @@ impl Config {
         Ok(Config {
             path,
             loaded_from_file,
+            text: text.to_string(),
             home: home.to_path_buf(),
             roots: without_nested(roots),
             missing_roots,
@@ -197,6 +200,12 @@ impl Config {
             cache_set: caches.iter().cloned().collect(),
             caches,
         })
+    }
+
+    /// Does the file say today what it said when this config was read? A file
+    /// that was only saved again, or changed and changed back, does.
+    pub fn is_current(&self, today: &Config) -> bool {
+        (self.loaded_from_file, &self.text) == (today.loaded_from_file, &today.text)
     }
 
     /// `path` itself is a skip directory.
