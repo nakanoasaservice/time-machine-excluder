@@ -10,15 +10,25 @@ It is a successor in spirit to [asimov](https://github.com/AsimovMac/asimov), bu
 
 Status: early. The core is tested, but it has not yet been run against a real Time Machine destination by its author. See [Limitations](#limitations).
 
+> **Setting it up with an AI assistant:** hand it the link to this repository and ask it to set the tool up. [SETUP.md](SETUP.md) has the steps for it to follow, from choosing the folders to cover to checking that the agent runs. If you are that assistant, follow SETUP.md rather than piecing the steps together from this page.
+
 ## Quick start
 
 ```sh
-time-machine-excluder scan --dry-run     # show what would be excluded; changes nothing
-time-machine-excluder scan               # exclude it
-time-machine-excluder service install    # keep doing it automatically from now on
+brew install nakanoasaservice/tap/time-machine-excluder
+
+# Say where your projects live. (Without this the whole home directory is covered.)
+mkdir -p ~/.config/time-machine-excluder
+echo 'roots = ["~/code"]' > ~/.config/time-machine-excluder/config.toml
+
+time-machine-excluder scan --dry-run          # show what would be excluded; changes nothing
+time-machine-excluder scan                    # exclude it
+brew services start time-machine-excluder     # keep doing it automatically from now on
 ```
 
 `time-machine-excluder why <dir>` explains any decision, and `time-machine-excluder undo` reverses one.
+
+Naming your project folders is optional, but worth it: scans get cheaper, and macOS has no reason to show the permission dialogs it puts up when a background program reads Desktop, Documents or Downloads (see [Configuration](#configuration)). Other ways to install are under [Installing](#installing).
 
 ## Installing
 
@@ -76,9 +86,9 @@ A directory is a candidate when one of these holds:
 
 | Signal | Example | Applies |
 | --- | --- | --- |
-| **Rule**: the name matches and a sentinel file sits beside it | `node_modules` next to `package.json` | inside git repositories |
-| **CACHEDIR.TAG**: the directory contains a valid [cache tag](https://bford.info/cachedir/) | `.mypy_cache`, `.ruff_cache`, uv's `.venv` | anywhere |
-| **Cache path**: listed under `[caches]` in the config | `~/.npm/_cacache` | anywhere |
+| **Rule**: the name matches and a sentinel file sits beside it | `node_modules` next to `package.json` | under the roots, inside git repositories |
+| **CACHEDIR.TAG**: the directory contains a valid [cache tag](https://bford.info/cachedir/) | `.mypy_cache`, `.ruff_cache`, uv's `.venv` | anywhere under the roots |
+| **Cache path**: listed under `[caches]` in the config | `~/.npm/_cacache` | wherever the path is |
 
 A candidate is then **kept in the backup** when any of these holds:
 
@@ -115,19 +125,19 @@ Why rules only apply inside repositories: outside of one, a `node_modules` next 
 
 ## Configuration
 
-Optional. `~/.config/time-machine-excluder/config.toml` (or `--config FILE`, or `$TIME_MACHINE_EXCLUDER_CONFIG`); see [`config.example.toml`](config.example.toml).
+Optional. `~/.config/time-machine-excluder/config.toml` (or `--config FILE`, or `$TIME_MACHINE_EXCLUDER_CONFIG`). [`config.example.toml`](config.example.toml) lists every key with its default. An example that uses most of them:
 
 ```toml
 roots = ["~/code", "/Volumes/Work"]     # default: ["~"]
-skip  = ["~/Downloads"]                  # never entered, in addition to the built-in list below
-keep  = ["~/code/legacy", "**/fixtures/node_modules"]
+skip  = ["~/Downloads"]                  # never entered, in addition to the built-in list below (default: none)
+keep  = ["~/code/legacy", "**/fixtures/node_modules"]    # default: none
 
-repos_only   = true    # rules apply only inside git repositories
-keep_tracked = true    # never exclude a directory holding git-tracked files
+repos_only   = true    # rules apply only inside git repositories (the default)
+keep_tracked = true    # never exclude a directory holding git-tracked files (the default)
 
 [caches]
-builtin = true                           # ~/.cache, ~/.npm/_cacache, ~/.cargo/registry, ...
-paths   = ["~/my-build-cache"]
+builtin = true                           # ~/.cache, ~/.npm/_cacache, ~/.cargo/registry, ... (default: false)
+paths   = ["~/my-build-cache"]           # default: none
 
 [rules]
 disable = ["ruby/vendor"]
@@ -168,11 +178,13 @@ Install the binary somewhere permanent before `service install`: the agent runs 
 ## Undoing everything
 
 ```sh
-time-machine-excluder service uninstall
+time-machine-excluder service uninstall # or `brew services stop time-machine-excluder`, if that is how the agent was started
 time-machine-excluder undo --all        # removes only exclusions time-machine-excluder set; others are left alone
 ```
 
-time-machine-excluder leaves nothing else behind: no cache, no state files.
+What is left is the program itself (`brew uninstall time-machine-excluder`), the config file and the log. There is no cache and no state file.
+
+`list` and `undo --all` look where the config's `roots` point. An exclusion made in a folder that is no longer among them stays, out of their sight: undo before narrowing `roots`, or name the directory (`undo <dir>`).
 
 ## Limitations
 
