@@ -14,7 +14,9 @@ use serde::Serialize;
 
 use crate::engine::{Action, Engine, KeepWhy, Record, Verdict};
 use crate::exclusion;
+use crate::git::Tracking;
 
+#[derive(Default)]
 pub struct ScanReport {
     pub records: Vec<Record>,
     /// Every excluded directory seen or created; the watcher uses it to drop
@@ -32,6 +34,24 @@ pub struct ScanReport {
 impl ScanReport {
     pub fn count(&self, action: Action) -> usize {
         self.records.iter().filter(|r| r.action == action).count()
+    }
+
+    fn note(&mut self, rec: Record) {
+        if settles(rec.action) {
+            self.covered.push(rec.path.clone());
+        }
+        self.records.push(rec);
+    }
+
+    /// Take in what a further walk found. The walk that led to its `roots`
+    /// has counted them already.
+    fn add(&mut self, walk: ScanReport, roots: &[PathBuf]) {
+        self.dirs += walk.dirs.saturating_sub(roots.len());
+        self.records.extend(walk.records);
+        self.covered.extend(walk.covered);
+        self.unreadable.extend(walk.unreadable);
+        self.undecided.extend(walk.undecided);
+        self.tracked.extend(walk.tracked);
     }
 }
 
@@ -73,8 +93,8 @@ fn settles(action: Action) -> bool {
 }
 
 /// Walk `roots`, excluding every directory the engine says should be excluded
-/// and lifting the exclusions git has overruled since they were made.
-/// `with_caches` also handles the fixed `[caches]` paths from the config.
+/// and lifting the exclusions that git or the config has overruled since they
+/// were made. `with_caches` also handles the fixed `[caches]` paths from the config.
 pub fn scan(engine: &Engine, roots: &[PathBuf], with_caches: bool, dry_run: bool) -> ScanReport {
     scan_deferring(engine, roots, &[], with_caches, dry_run)
 }
@@ -83,18 +103,30 @@ pub fn scan(engine: &Engine, roots: &[PathBuf], with_caches: bool, dry_run: bool
 /// caller scans those separately (see the watcher's permission gates).
 pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool, dry_run: bool) -> ScanReport {
     let started = Instant::now();
-    let (mut report, mut reopened) = pass(engine, roots, defer, with_caches, dry_run);
-    // A directory that has just gone back into the backup is walked like any
-    // other kept one: it may hold dependency directories of its own.
-    while !reopened.is_empty() {
-        let (inner, deeper) = pass(engine, &reopened, defer, false, dry_run);
-        report.dirs += inner.dirs.saturating_sub(reopened.len());
-        report.records.extend(inner.records.into_iter().filter(|rec| !reopened.contains(&rec.path)));
-        report.covered.extend(inner.covered);
-        report.unreadable.extend(inner.unreadable);
-        report.undecided.extend(inner.undecided);
-        report.tracked.extend(inner.tracked);
-        reopened = deeper;
+    let mut report = ScanReport::default();
+    if with_caches {
+        // These need no walk to be found, and the walks leave them alone.
+        for cache in &engine.cfg.caches {
+            let rec = engine.handle(cache, dry_run);
+            if rec.action != Action::NoMatch {
+                report.note(rec);
+            }
+        }
+    }
+    let first = pass(engine, roots, false, defer, with_caches, dry_run);
+    report.add(first.report, &[]);
+    let (mut reopened, mut kept) = (first.reopened, first.kept);
+    while !reopened.is_empty() || !kept.is_empty() {
+        // What a keep pattern covers is walked for the sake of exclusions
+        // older than the pattern.
+        let under_keep = pass(engine, &kept, true, defer, with_caches, dry_run);
+        report.add(under_keep.report, &kept);
+        // A directory git has just put back into the backup is walked like
+        // any other it keeps: it may hold dependency directories of its own.
+        let mut inside = pass(engine, &reopened, false, defer, false, dry_run);
+        inside.report.records.retain(|rec| !reopened.contains(&rec.path));
+        report.add(inside.report, &reopened);
+        (reopened, kept) = (inside.reopened, inside.kept);
     }
     report.records.sort_by(|a, b| a.path.cmp(&b.path));
     report.unreadable.sort();
@@ -102,10 +134,26 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
     report
 }
 
-/// One walk over `roots`. Also returns the directories whose exclusion it
-/// lifted, which nothing has looked inside yet.
-fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool, dry_run: bool) -> (ScanReport, Vec<PathBuf>) {
-    let started = Instant::now();
+/// What one walk found, and where it leaves others to look.
+struct Pass {
+    report: ScanReport,
+    /// Directories whose exclusion git overruled. Nothing has looked inside yet.
+    reopened: Vec<PathBuf>,
+    /// Directories a keep pattern covers, which this walk did not enter.
+    kept: Vec<PathBuf>,
+}
+
+/// Under a keep pattern a walk is after exclusions made before the pattern
+/// was written, so it goes where the walk that made them went: past a matching
+/// directory only if git tracks files in it, or cannot say.
+fn was_entered(engine: &Engine, dir: &Path) -> bool {
+    engine.cfg.keep_tracked && !matches!(engine.git.tracking(dir), Tracking::Untracked | Tracking::NotARepo)
+}
+
+/// One walk over `roots`. With `under_keep` every root is covered by a keep
+/// pattern: nothing is excluded there, and what was is put back.
+/// `skip_caches` leaves the fixed `[caches]` paths to the caller.
+fn pass(engine: &Engine, roots: &[PathBuf], under_keep: bool, defer: &[PathBuf], skip_caches: bool, dry_run: bool) -> Pass {
     let cfg = &engine.cfg;
     let records = Mutex::new(Vec::new());
     let covered = Mutex::new(Vec::new());
@@ -113,6 +161,7 @@ fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool
     let undecided = Mutex::new(Vec::new());
     let tracked = Mutex::new(Vec::new());
     let reviewable = Mutex::new(Vec::new());
+    let kept = Mutex::new(Vec::new());
     let dirs = AtomicUsize::new(0);
 
     let note = |rec: Record| {
@@ -122,29 +171,25 @@ fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool
         records.lock().unwrap().push(rec);
     };
 
-    if with_caches {
-        for cache in &cfg.caches {
-            let rec = engine.handle(cache, dry_run);
-            if rec.action != Action::NoMatch {
-                note(rec);
-            }
-        }
-    }
-
-    // A root that is itself inside an excluded or kept tree needs no walk.
+    // A root that is itself inside an excluded tree needs no walk, and one
+    // that a keep pattern covers gets the walk for those.
     let mut walk_roots = Vec::new();
     for root in roots {
         if let Some(by) = exclusion::excluded_ancestor(root) {
             note(engine.apply(root, Verdict::Covered(by.to_path_buf()), dry_run));
-        } else if !cfg.keeps_deep(root) {
+        } else if under_keep || !cfg.keeps_deep(root) {
             walk_roots.push(root.clone());
+        } else {
+            dirs.fetch_add(1, Relaxed);
+            kept.lock().unwrap().push(root.clone());
         }
     }
 
     let closed = cfg.skip.iter().chain(defer).cloned().collect();
     if let Some(walker) = walker(&walk_roots, closed, engine.walk_threads) {
         walker.run(|| {
-            let (note, covered, unreadable, undecided, tracked, reviewable, dirs) = (&note, &covered, &unreadable, &undecided, &tracked, &reviewable, &dirs);
+            let (note, covered, unreadable, undecided, tracked, reviewable, kept, dirs) =
+                (&note, &covered, &unreadable, &undecided, &tracked, &reviewable, &kept, &dirs);
             Box::new(move |entry| {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -161,16 +206,15 @@ fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool
                 let path = entry.path();
                 dirs.fetch_add(1, Relaxed);
                 // (Skip directories below a root never get here; one given as a root does.)
-                if cfg.is_skip_dir(path) || (with_caches && cfg.is_cache_path(path)) {
+                if cfg.is_skip_dir(path) || (skip_caches && cfg.is_cache_path(path)) {
                     return Skip;
                 }
-                if cfg.keeps(path) {
-                    if let Some(reason) = engine.classify(path) {
-                        note(engine.apply(path, Verdict::Kept { reason, why: KeepWhy::Pattern }, dry_run));
-                    }
+                if !under_keep && cfg.keeps(path) {
+                    kept.lock().unwrap().push(path.to_path_buf());
                     return Skip;
                 }
-                let verdict = engine.verdict_unreviewed(path, false);
+                // Under a keep pattern it is an ancestor that the pattern matches.
+                let verdict = engine.verdict_unreviewed(path, under_keep);
                 let next = match &verdict {
                     Verdict::NoMatch => return Continue,
                     // Someone else excluded a directory time-machine-excluder has no opinion on: prune quietly.
@@ -195,6 +239,13 @@ fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool
                         undecided.lock().unwrap().push(path.to_path_buf());
                         Continue
                     }
+                    // A dry run leaves it excluded.
+                    Verdict::Lift { .. } if dry_run => {
+                        covered.lock().unwrap().push(path.to_path_buf());
+                        Skip
+                    }
+                    // (Both only come up under a keep pattern.)
+                    Verdict::Lift { .. } | Verdict::Kept { why: KeepWhy::Pattern, .. } if was_entered(engine, path) => Continue,
                     _ => Skip,
                 };
                 note(engine.apply(path, verdict, dry_run));
@@ -223,9 +274,9 @@ fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool
         unreadable: unreadable.into_inner().unwrap(),
         undecided: undecided.into_inner().unwrap(),
         tracked: tracked.into_inner().unwrap(),
-        elapsed: started.elapsed(),
+        elapsed: Duration::ZERO,
     };
-    (report, reopened)
+    Pass { report, reopened, kept: kept.into_inner().unwrap() }
 }
 
 #[derive(Debug, Serialize)]
@@ -486,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_patterns_prune_whole_subtrees() {
+    fn nothing_is_excluded_under_a_keep_pattern() {
         let t = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(t.path()).unwrap();
         tree(&home);
@@ -495,7 +546,86 @@ mod tests {
         assert!(!exclusion::is_excluded(&home.join("a/node_modules")));
         assert!(!exclusion::is_excluded(&home.join("d/.venv")));
         assert_eq!(report.count(Action::Excluded), 2);
-        assert_eq!(report.count(Action::Kept), 1, "the .venv is reported as kept; ~/a is skipped silently");
+        let kept: Vec<_> = report.records.iter().filter(|r| r.action == Action::Kept).map(|r| r.path.clone()).collect();
+        assert_eq!(kept, [home.join("a/node_modules"), home.join("d/.venv")], "what matches is reported, and not walked into");
+        assert_eq!(report.dirs, scan(&engine(&home, ""), &e.cfg.roots, true, true).dirs, "~/a costs no more to walk than it would without the pattern");
+    }
+
+    #[test]
+    fn exclusions_older_than_a_keep_pattern_are_lifted() {
+        let t = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(t.path()).unwrap();
+        // A project to be backed up whole from now on, with a repository in it
+        // that commits its vendor directory; a fixture; and a project nobody
+        // wrote a pattern for.
+        for dir in [
+            "legacy/app/node_modules/dep",
+            "legacy/app/dist",
+            "legacy/theirs",
+            "legacy/svc/vendor/tool/node_modules/dep",
+            "legacy/svc/node_modules/dep/node_modules",
+            "web/fixtures/node_modules",
+            "web/node_modules",
+        ] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for file in [
+            "legacy/app/package.json",
+            "legacy/svc/go.mod",
+            "legacy/svc/package.json",
+            "legacy/svc/vendor/tool/main.go",
+            "legacy/svc/vendor/tool/package.json",
+            "legacy/svc/node_modules/dep/package.json",
+            "web/fixtures/package.json",
+            "web/package.json",
+        ] {
+            fs::write(home.join(file), "").unwrap();
+        }
+        crate::git::run(&home.join("legacy/svc"), &["init", "-q"]);
+        crate::git::run(&home.join("legacy/svc"), &["add", "go.mod", "vendor/tool/main.go"]);
+        // As scans left things before `keep` was written.
+        let rule = "rule:javascript/node_modules";
+        let older = ["legacy/app/node_modules", "legacy/svc/vendor/tool/node_modules", "web/fixtures/node_modules"];
+        for (dir, label) in older.iter().map(|dir| (*dir, rule)).chain([("legacy/app/dist", "manual")]) {
+            xattr::set(home.join(dir), exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
+            xattr::set(home.join(dir), exclusion::MANAGED_XATTR, label.as_bytes()).unwrap();
+        }
+        xattr::set(home.join("legacy/theirs"), exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
+        let e = engine(&home, "keep = [\"~/legacy\", \"**/fixtures/node_modules\"]");
+        let actions = |report: &ScanReport| -> Vec<(String, Action)> {
+            report.records.iter().map(|r| (r.path.strip_prefix(&home).unwrap().to_string_lossy().into_owned(), r.action)).collect()
+        };
+        let outcome = |lifted: Action, excluded: Action| {
+            [
+                ("legacy/app/dist", Action::AlreadyExcluded),
+                ("legacy/app/node_modules", lifted),
+                ("legacy/svc/node_modules", Action::Kept),
+                ("legacy/svc/vendor", Action::Kept),
+                ("legacy/svc/vendor/tool/node_modules", lifted),
+                ("web/fixtures/node_modules", lifted),
+                ("web/node_modules", excluded),
+            ]
+            .map(|(dir, action)| (dir.to_string(), action))
+        };
+        let is_excluded = |dir: &&str| exclusion::is_excluded(&home.join(dir));
+
+        let dry = scan(&e, &e.cfg.roots, true, true);
+        assert_eq!(actions(&dry), outcome(Action::WouldInclude, Action::WouldExclude));
+        assert!(older.iter().all(is_excluded), "a dry run changes nothing");
+        assert!(older.iter().all(|dir| dry.covered.contains(&home.join(dir))));
+
+        let report = scan(&e, &e.cfg.roots, true, false);
+        assert_eq!(actions(&report), outcome(Action::Included, Action::Excluded));
+        assert!(!older.iter().any(is_excluded));
+        assert!(older.iter().all(|dir| exclusion::managed_by(&home.join(dir)).is_none() && !report.covered.contains(&home.join(dir))));
+        assert!(is_excluded(&"legacy/app/dist"), "an exclusion made by hand outranks a pattern");
+        assert!(is_excluded(&"legacy/theirs"), "someone else's is not time-machine-excluder's to undo");
+        assert!(is_excluded(&"web/node_modules"), "no pattern covers it");
+        assert!(report.tracked.is_empty() && report.undecided.is_empty(), "nothing under a pattern hangs on git");
+        assert_eq!(report.dirs, dry.dirs, "nothing is counted twice, and nothing untracked is walked into");
+
+        let after = scan(&e, &e.cfg.roots, true, false);
+        assert_eq!(actions(&after), outcome(Action::Kept, Action::AlreadyExcluded));
     }
 
     #[test]

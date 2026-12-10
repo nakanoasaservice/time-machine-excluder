@@ -45,6 +45,14 @@ impl Reason {
         label.starts_with("rule:") || label.starts_with("marker:")
     }
 
+    /// Does an exclusion recorded under `label` give way to a keep pattern
+    /// written afterwards? Everything a keep pattern would have prevented does
+    /// (see [`Engine::policy`]): all but `time-machine-excluder exclude`, which names one
+    /// directory and outranks a pattern. Unknown labels count as that, too.
+    pub fn yields_to_keep(label: &str) -> bool {
+        Self::was_inferred(label) || label == Reason::CachePath.label()
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Reason::Rule(m) => format!("{} ({} beside it)", m.id, m.sentinel),
@@ -102,9 +110,12 @@ pub enum Verdict {
         reason: Reason,
     },
     /// time-machine-excluder excluded it, and would not today: it has come to hold files git
-    /// tracks. The exclusion is lifted. `was` is the provenance recorded then.
+    /// tracks ([`KeepWhy::Tracked`]), or the config has come to name it under
+    /// `keep` ([`KeepWhy::Pattern`]). The exclusion is lifted. `was` is the
+    /// provenance recorded then.
     Lift {
         was: String,
+        why: KeepWhy,
     },
 }
 
@@ -192,10 +203,15 @@ impl Engine {
     pub fn verdict(&self, dir: &Path, deep: bool) -> Verdict {
         match self.verdict_unreviewed(dir, deep) {
             Verdict::AlreadyExcluded { managed: Some(was), .. } if self.reviewable(dir, &was) && self.git.tracking(dir) == Tracking::Tracked => {
-                Verdict::Lift { was }
+                Verdict::Lift { was, why: KeepWhy::Tracked }
             }
             verdict => verdict,
         }
+    }
+
+    /// Does a keep pattern match `dir` (with `deep`: or one of its ancestors)?
+    fn keeps(&self, dir: &Path, deep: bool) -> bool {
+        if deep { self.cfg.keeps_deep(dir) } else { self.cfg.keeps(dir) }
     }
 
     /// Is the exclusion on `dir`, recorded by time-machine-excluder as `managed`, one that git
@@ -243,18 +259,23 @@ impl Engine {
     /// Lift the exclusion on `dir`, one of the [`overruled`](Self::overruled).
     pub fn lift(&self, dir: &Path, dry_run: bool) -> Record {
         let was = exclusion::managed_by(dir).unwrap_or_default();
-        self.apply(dir, Verdict::Lift { was }, dry_run)
+        self.apply(dir, Verdict::Lift { was, why: KeepWhy::Tracked }, dry_run)
     }
 
     /// [`verdict`](Self::verdict), minus the question whether git has overruled
     /// an existing exclusion. A scan meets every excluded directory there is
     /// and asks about them together afterwards (see [`overruled`](Self::overruled)).
+    /// Whether the config has overruled one is settled here: it costs nothing to ask.
     pub fn verdict_unreviewed(&self, dir: &Path, deep: bool) -> Verdict {
         if deep && let Some(ancestor) = exclusion::excluded_ancestor(dir) {
             return Verdict::Covered(ancestor.to_path_buf());
         }
         if exclusion::is_excluded(dir) {
-            return Verdict::AlreadyExcluded { managed: exclusion::managed_by(dir), reason: self.classify(dir) };
+            return match exclusion::managed_by(dir) {
+                // The pattern is newer than the exclusion, or there would be none.
+                Some(was) if Reason::yields_to_keep(&was) && self.keeps(dir, deep) => Verdict::Lift { was, why: KeepWhy::Pattern },
+                managed => Verdict::AlreadyExcluded { managed, reason: self.classify(dir) },
+            };
         }
         match self.classify(dir) {
             None => Verdict::NoMatch,
@@ -269,7 +290,7 @@ impl Engine {
             if exclusion::has_keep_marker(dir) {
                 return Verdict::Kept { reason, why: KeepWhy::Marker };
             }
-            if if deep { self.cfg.keeps_deep(dir) } else { self.cfg.keeps(dir) } {
+            if self.keeps(dir, deep) {
                 return Verdict::Kept { reason, why: KeepWhy::Pattern };
             }
         }
@@ -320,8 +341,8 @@ impl Engine {
                     Err(e) => rec(Action::Failed, Some(reason.label()), Some(e.to_string())),
                 }
             }
-            Verdict::Lift { was } => {
-                let detail = "contains files tracked by git now".to_string();
+            Verdict::Lift { was, why } => {
+                let detail = format!("{} now", why.describe());
                 if dry_run {
                     return rec(Action::WouldInclude, Some(was), Some(detail));
                 }
@@ -459,7 +480,7 @@ mod tests {
         assert_eq!(e.released(std::slice::from_ref(&vendor)), std::slice::from_ref(&vendor));
 
         crate::git::run(&repo, &["add", "vendor", "dist", "build", "tmp"]);
-        assert_eq!(e.verdict(&vendor, true), Verdict::Lift { was: label.clone() });
+        assert_eq!(e.verdict(&vendor, true), Verdict::Lift { was: label.clone(), why: KeepWhy::Tracked });
         assert_eq!(e.verdict_unreviewed(&vendor, true), Verdict::AlreadyExcluded { managed: Some(label.clone()), reason: e.classify(&vendor) });
         assert_eq!(e.overruled(std::slice::from_ref(&vendor)), std::slice::from_ref(&vendor));
         assert_eq!(e.released(&[vendor.clone(), home.join("not-a-repo/vendor")]), Vec::<PathBuf>::new());
@@ -476,6 +497,49 @@ mod tests {
         assert_eq!((rec.action, rec.reason), (Action::Included, Some(label)));
         assert!(!exclusion::is_excluded(&vendor) && exclusion::managed_by(&vendor).is_none());
         assert!(matches!(e.verdict(&vendor, true), Verdict::Kept { why: KeepWhy::Tracked, .. }));
+    }
+
+    #[test]
+    fn an_exclusion_is_lifted_once_a_keep_pattern_covers_it() {
+        let t = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(t.path()).unwrap();
+        let nm = project(&home.join("legacy"), "app").join("node_modules");
+        let fixture = project(&home.join("web"), "fixtures").join("node_modules");
+        let elsewhere = project(&home, "web").join("node_modules");
+        let (cache, tagged, by_hand, theirs) = (home.join("legacy/cache"), home.join("legacy/tagged"), home.join("legacy/by-hand"), home.join("legacy/theirs"));
+        for dir in [&cache, &tagged, &by_hand, &theirs] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        // As runs left them before `keep` was written.
+        let rule = "rule:javascript/node_modules";
+        for (dir, label) in [(&nm, rule), (&fixture, rule), (&elsewhere, rule), (&cache, "cache-path"), (&tagged, "marker:CACHEDIR.TAG"), (&by_hand, "manual")]
+        {
+            excluded_earlier(dir, label);
+        }
+        xattr::set(&theirs, exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
+        let e = engine(&home, "repos_only = false\nkeep = [\"~/legacy\", \"**/fixtures/node_modules\"]\n[caches]\npaths = [\"~/legacy/cache\"]");
+
+        let lift = |was: &str| Verdict::Lift { was: was.into(), why: KeepWhy::Pattern };
+        for (dir, was) in [(&nm, rule), (&fixture, rule), (&cache, "cache-path"), (&tagged, "marker:CACHEDIR.TAG")] {
+            assert_eq!(e.verdict(dir, true), lift(was), "{}", dir.display());
+        }
+        // A pattern that matches the directory itself needs no look at its ancestors; one that matches an ancestor does.
+        assert_eq!(e.verdict_unreviewed(&fixture, false), lift(rule));
+        assert!(matches!(e.verdict_unreviewed(&nm, false), Verdict::AlreadyExcluded { .. }));
+        // Outside the patterns, excluded by name, or not time-machine-excluder's to undo.
+        for (dir, why) in [(&elsewhere, "no pattern"), (&by_hand, "`time-machine-excluder exclude`"), (&theirs, "set by something else")] {
+            assert!(matches!(e.verdict(dir, true), Verdict::AlreadyExcluded { .. }), "{why}");
+        }
+
+        assert_eq!(e.handle(&nm, true).action, Action::WouldInclude);
+        assert!(exclusion::is_excluded(&nm), "dry run must not write");
+        let rec = e.handle(&nm, false);
+        assert_eq!(
+            (rec.action, rec.reason.as_deref(), rec.detail.as_deref()),
+            (Action::Included, Some(rule), Some("matches a keep pattern in the config now"))
+        );
+        assert!(!exclusion::is_excluded(&nm) && exclusion::managed_by(&nm).is_none());
+        assert!(matches!(e.verdict(&nm, true), Verdict::Kept { why: KeepWhy::Pattern, .. }));
     }
 
     #[test]

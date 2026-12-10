@@ -12,6 +12,8 @@ skip = []
 
 # Never exclude these (and nothing below them). Absolute paths, ~/ paths,
 # or globs starting with **/. `*` does not cross a `/`; `**` does.
+# What time-machine-excluder excluded there earlier goes back into the backup
+# at the next scan (not what you excluded by hand).
 keep = []
 # keep = ["~/code/legacy", "**/fixtures/node_modules"]
 

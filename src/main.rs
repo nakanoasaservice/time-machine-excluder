@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use config::Config;
-use engine::{Action, Engine, Reason, Record, Verdict};
+use engine::{Action, Engine, KeepWhy, Reason, Record, Verdict};
 use git::{Git, Tracking};
 
 #[derive(Parser)]
@@ -265,6 +265,9 @@ fn cmd_why(engine: &Engine, path: &Path, json: bool) -> Result<ExitCode> {
         Verdict::AlreadyExcluded { .. } => "nothing to do: already excluded".to_string(),
         Verdict::Kept { why, .. } => format!("kept in the backup: {}", why.describe()),
         Verdict::Exclude { .. } => "will be excluded by the next `time-machine-excluder scan` (or right away by `time-machine-excluder watch`)".to_string(),
+        Verdict::Lift { why: KeepWhy::Pattern, .. } => {
+            "will be put back into the backup by the next `time-machine-excluder scan`: a keep pattern in the config covers it now".to_string()
+        }
         Verdict::Lift { .. } => {
             "will be put back into the backup by the next `time-machine-excluder scan` (or within seconds by `time-machine-excluder watch`): it holds files tracked by git now".to_string()
         }

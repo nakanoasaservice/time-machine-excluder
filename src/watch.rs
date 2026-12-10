@@ -581,6 +581,8 @@ impl Watcher {
                     self.covered.insert(ancestor.to_path_buf());
                 }
             }
+            // Excluded earlier, and turning up where a keep pattern covers it.
+            Action::Included | Action::WouldInclude => self.note_lift(&rec),
             other => {
                 self.covered.remove(path);
                 if other == Action::OutsideRepo {
@@ -935,6 +937,44 @@ mod tests {
         w.run_due_reviews(far);
         assert!(exclusion::is_excluded(&nm) && exclusion::is_excluded(&vendor), "nothing in them is tracked any more");
         assert!(w.tracked.is_empty() && w.covered.contains(&nm) && w.covered.contains(&vendor));
+    }
+
+    #[test]
+    fn what_a_keep_pattern_covers_is_put_back_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = |name: &str| {
+            let dir = home.join("legacy").join(name);
+            std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+            std::fs::write(dir.join("package.json"), "{}").unwrap();
+            dir.join("node_modules")
+        };
+        // As a run left it before `keep` was written.
+        let excluded_earlier = |dir: &Path| {
+            xattr::set(dir, exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
+            xattr::set(dir, exclusion::MANAGED_XATTR, b"rule:javascript/node_modules").unwrap();
+        };
+        let cfg = Config::from_toml("repos_only = false\nkeep = [\"~/legacy\"]", &home, home.join("c.toml"), true).unwrap();
+        let engine: &'static Engine = Box::leak(Box::new(Engine::new(cfg)));
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Watcher::new(engine, false, tx);
+
+        let app = project("app");
+        excluded_earlier(&app);
+        w.scan_tree(std::slice::from_ref(&home), true, true);
+        assert!(!exclusion::is_excluded(&app) && !w.covered.contains(&app), "the scan the agent starts with lifts it");
+
+        // One that turns up later, moved in from elsewhere with its attributes.
+        let site = project("site");
+        excluded_earlier(&site);
+        w.handle(Msg::Dir(site.clone()));
+        assert!(!exclusion::is_excluded(&site) && !w.covered.contains(&site));
+
+        // And nothing new is excluded there.
+        let fresh = project("fresh");
+        w.handle(Msg::Dir(fresh.clone()));
+        w.handle(Msg::Sentinel { parent: home.join("legacy/fresh"), name: "package.json".into() });
+        assert!(!exclusion::is_excluded(&fresh));
     }
 
     #[test]

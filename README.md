@@ -40,6 +40,8 @@ Otherwise time-machine-excluder sets the exclusion through the documented `NSURL
 
 **Git has the last word, later too.** When a directory time-machine-excluder excluded comes to hold tracked files (a project starts committing its `vendor/`, a `git add .` sweeps up `node_modules`), the exclusion is lifted: by the agent a couple of seconds after git rewrites its index, and by every `time-machine-excluder scan`. When the files are untracked again, so is the reverse. This only ever touches exclusions time-machine-excluder made on its own judgement. One you made with `time-machine-excluder exclude`, a path under `[caches]`, or an exclusion set by another tool stays whatever the directory holds.
 
+**So does `keep`.** A pattern you write after a directory was excluded takes that exclusion back: the next scan lifts it, on the directory the pattern matches and on any below it. Again only time-machine-excluder's own exclusions are touched, and one you made with `time-machine-excluder exclude` stays: naming a directory outranks a pattern.
+
 Why rules only apply inside repositories: outside of one, a `node_modules` next to a `package.json` is usually part of an installed tool (an editor extension, a bundled runtime), not a project you can rebuild with one command. A cache that tags itself with `CACHEDIR.TAG` has said so explicitly, so that counts everywhere.
 
 `time-machine-excluder rules` prints the active rule table (about 50 rules covering JavaScript, Python, Rust, Go, JVM, .NET, Swift, Dart, Elixir, Terraform and more).
@@ -86,6 +88,8 @@ sentinels = ["codegen.yml"]
 ```
 
 Unknown keys and unknown rule ids are errors, not silently ignored.
+
+The background agent reads the config once, when it starts, and goes by that until it is restarted. After changing the config, run `time-machine-excluder service install` again: the scan the agent starts with applies the change, which includes lifting the exclusions a new `keep` pattern covers.
 
 If your projects live in a few folders, name them in `roots`. Scans get several times cheaper, and with Desktop, Documents and Downloads out of scope macOS has nothing to ask the background agent about.
 

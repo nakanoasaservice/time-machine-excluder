@@ -215,6 +215,44 @@ fn a_directory_that_becomes_tracked_goes_back_into_the_backup() {
 }
 
 #[test]
+fn a_keep_pattern_written_later_puts_directories_back_into_the_backup() {
+    let s = Sandbox::new(PLAIN_DIRS);
+    for project in ["legacy/app", "legacy/tool", "web"] {
+        s.dir(&format!("{project}/node_modules/dep"));
+        s.file(&format!("{project}/package.json"), "{}");
+    }
+    let docs = s.dir("legacy/docs");
+    s.stdout(&["scan"]);
+    s.stdout(&["exclude", docs.to_str().unwrap()]);
+    assert!(s.excluded("legacy/app/node_modules") && s.excluded("legacy/tool/node_modules") && s.excluded("web/node_modules"));
+
+    // One project is to be backed up whole from now on.
+    let legacy = s.root.join("legacy");
+    fs::write(&s.config, format!("{}keep = [{:?}]\n", fs::read_to_string(&s.config).unwrap(), legacy.to_str().unwrap())).unwrap();
+    let app = legacy.join("app/node_modules");
+    let why = s.stdout(&["why", app.to_str().unwrap()]);
+    assert!(why.contains("will be put back into the backup") && why.contains("a keep pattern in the config covers it now"), "{why}");
+    let dry = s.json(&["scan", "--dry-run", "--json"]);
+    assert_eq!(actions(&dry, "would_include").len(), 2);
+    assert!(s.excluded("legacy/app/node_modules"), "a dry run changes nothing");
+
+    // A scan of a directory inside the pattern does its share ...
+    let text = s.stdout(&["scan", legacy.join("app").to_str().unwrap()]);
+    assert!(text.contains("1 put back into the backup"), "{text}");
+    assert!(!s.excluded("legacy/app/node_modules") && s.excluded("legacy/tool/node_modules"));
+    // ... and a scan of everything the rest.
+    let report = s.json(&["scan", "--json"]);
+    assert_eq!((actions(&report, "included").len(), actions(&report, "kept").len()), (1, 1));
+    assert!(!s.excluded("legacy/tool/node_modules"));
+    assert_eq!(s.json(&["list", "--mine", "--json"]).as_array().unwrap().len(), 2, "what is left: the one outside the pattern, and the one made by hand");
+    assert!(s.excluded("web/node_modules"), "no pattern covers it");
+    assert!(s.excluded("legacy/docs"), "an exclusion made by hand outranks a pattern");
+
+    let again = s.json(&["scan", "--json"]);
+    assert_eq!((actions(&again, "included").len(), actions(&again, "kept").len()), (0, 2));
+}
+
+#[test]
 fn outside_repositories_only_explicit_markers_count() {
     let s = Sandbox::new("");
     // A tool bundle that merely looks like a project: left alone by default.
