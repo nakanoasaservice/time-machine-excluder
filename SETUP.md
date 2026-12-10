@@ -1,45 +1,52 @@
 # Setting up time-machine-excluder
 
-Written for an AI assistant that was handed this repository and asked to set the tool up on someone's Mac. A person can follow it just as well.
+The complete procedure for setting the tool up on a Mac. It is written so that an AI assistant asked to "set this up" can carry it out; a person can follow it just as well.
 
-**What you are setting up.** A command-line program and a background agent that keep dependency and build directories (`node_modules`, `target`, `.venv`, …) out of Time Machine backups. It marks those directories with the same extended attribute `tmutil addexclusion` sets; it deletes nothing and needs no root.
+**What gets set up.** A command-line program and a background agent that keep dependency and build directories (`node_modules`, `target`, `.venv`, …) out of Time Machine backups. It marks those directories with the same extended attribute `tmutil addexclusion` sets; it deletes nothing and needs no root.
 
-**Done means:**
+**A finished setup:**
 
 1. the program is installed;
 2. its config names the folders where the user's projects live;
 3. the dependency directories already there are excluded, after the user has seen what would be;
 4. the background agent is running;
-5. you have told the user what was done and how to undo it.
+5. the user has been told what was done and how to undo it.
 
 ## Ground rules
 
-- macOS only. Never use `sudo`: nothing here needs it.
-- The commands set extended attributes under the home directory and register a launchd agent. In a sandboxed shell they fail. If yours is sandboxed, ask for these commands to be run outside it; do not look for a way around it. If you cannot run commands on the Mac at all, give the user the commands of each step to paste, and read the output with them.
-- There is one question you must ask, in step 3, and you wait for the answer. Beyond it, ask only when a step fails or something looks wrong.
-- Before that answer, nothing is written to the Mac apart from installing the program.
-- The commands work in sh, bash, zsh and fish. Folder names in them (`~/code`, `~/work`) are examples: put in the ones you found.
+- macOS only. Never run `sudo` yourself: nothing here needs it, except a rebuild the user does on the Home Manager path.
+- The commands set extended attributes under the home directory and register a launchd agent. In a sandboxed shell they fail with "Operation not permitted", or look as if nothing were there. If yours is sandboxed, ask for these commands to be run outside it; do not look for a way around it. If you cannot run commands on the Mac at all, give the user the commands of each step to paste, and read the output with them.
+- Being asked to set the tool up covers installing it. Everything after that waits for one question, in step 3: ask it, and wait for the answer. Beyond it, ask only when this guide says so, a step fails, or something looks wrong.
+- Change nothing you were not asked to: no shell startup files, no other settings.
+- The commands work in sh, bash, zsh and fish (3.4 or later). Folder names in them (`~/code`, `~/work`) are examples: put in the ones you found.
 - Every step is safe to repeat.
 
 ## 1. Look at the machine
 
 ```sh
 sw_vers -productName                      # must say macOS
-command -v time-machine-excluder          # already installed?
+command -v time-machine-excluder || ls ~/.local/bin/time-machine-excluder 2>/dev/null    # already installed?
 command -v brew || ls /opt/homebrew/bin/brew /usr/local/bin/brew 2>/dev/null
-command -v darwin-rebuild home-manager nix
+command -v darwin-rebuild home-manager
+xcode-select -p 2>/dev/null || ls /opt/homebrew/bin/git /usr/local/bin/git 2>/dev/null   # is there a git?
 launchctl print gui/$(id -u)/time-machine-excluder.agent >/dev/null 2>&1 && echo "the agent is set up"
 cat ~/.config/time-machine-excluder/config.toml 2>/dev/null    # an existing config?
+printenv TIME_MACHINE_EXCLUDER_CONFIG
 ```
 
-The agent has the label `time-machine-excluder.agent` however it was started (`service install`, `brew services` or Home Manager). If `$TIME_MACHINE_EXCLUDER_CONFIG` is set, that file is the config instead.
+A line that prints nothing means "not there". The agent has the label `time-machine-excluder.agent` however it was started (`service install`, `brew services` or Home Manager).
 
-Which case is it?
+Two things to settle before going on:
 
-- **Installed and the agent set up:** run `time-machine-excluder doctor` and `time-machine-excluder service status`. If both are fine, there is nothing to install. Report what you found (step 7) and stop. If the config has no `roots`, the whole home directory is covered; that works, so mention it rather than change it.
-- **Installed, no agent:** skip step 2.
-- **The Mac's configuration uses Home Manager** (`home-manager` exists, or `darwin-rebuild` exists and the user's nix configuration mentions `home-manager`): go to [With Home Manager](#with-home-manager) instead of steps 2 to 5, even if Homebrew is there too.
-- **Anything else:** step 2.
+- **No git** (the fifth line printed nothing): the program asks git which directories hold tracked files, and without git it excludes nothing inside repositories. Tell the user and let them install Apple's developer tools (`xcode-select --install` opens a dialog they have to answer). Do not run `git` to find out whether it is there: on a Mac without those tools, that alone opens the dialog.
+- **`TIME_MACHINE_EXCLUDER_CONFIG` is set:** the command line would read that file while the background agent reads the default one. Tell the user and ask which they want before going on.
+
+Then take the first case that applies:
+
+1. **The Mac's configuration uses Home Manager** (`home-manager` exists, or `darwin-rebuild` exists and the user's nix configuration mentions `home-manager`; where to look is in that section): go to [With Home Manager](#with-home-manager) instead of steps 2 to 5, whatever else is installed.
+2. **Installed and the agent set up:** run `time-machine-excluder service status`, and `time-machine-excluder doctor` if the config names `roots` (without them `doctor` looks into Desktop, Documents and Downloads, and macOS may put up a dialog for your terminal). If they are fine, there is nothing to install: report what you found (step 7) and stop. A config without `roots` covers the whole home directory, which works; mention that step 3 would narrow it, and change nothing unless asked.
+3. **Installed, no agent:** skip step 2.
+4. **Anything else:** step 2.
 
 ## 2. Install
 
@@ -49,6 +56,8 @@ With Homebrew (if `brew` is not on the `PATH`, use the full path the `ls` above 
 brew install nakanoasaservice/tap/time-machine-excluder
 ```
 
+On a Mac where nix-darwin manages Homebrew, a formula installed by hand may be removed at the next rebuild: add it to the `homebrew.brews` list of that configuration instead, with the user's agreement.
+
 Without Homebrew, take the binary from the latest release: one file for Apple Silicon and Intel alike. Do not install a package manager for this; that would be the user's decision.
 
 ```sh
@@ -57,7 +66,7 @@ curl -fsSL "$(curl -fsSL https://api.github.com/repos/nakanoasaservice/time-mach
   | grep -o 'https://[^"]*_darwin_universal\.tar\.gz')" | tar -xz -C ~/.local/bin time-machine-excluder
 ```
 
-If `~/.local/bin` is not on the `PATH`, call the program by its full path in the steps below and say so at the end. (With nix but without Home Manager, `nix profile install github:nakanoasaservice/time-machine-excluder` is a third way.)
+If `~/.local/bin` is not on the `PATH`, call the program by its full path in the steps below, and tell the user at the end rather than editing their shell startup files.
 
 Then, however it got there:
 
@@ -67,7 +76,9 @@ time-machine-excluder --version           # prints: time-machine-excluder <versi
 
 ## 3. Choose the folders, show a dry run, ask
 
-The config's `roots` are the folders that get scanned and watched; what lies outside them is simply left in the backup. Left out, the root is the whole home directory, and that has a cost: the first time the background agent reads Desktop, Documents and Downloads, macOS puts up a permission dialog for each, and it does so again after every upgrade (the program is not signed with a Developer ID, so each version is a new program to macOS). Naming the folders that hold projects avoids the dialogs and makes every scan cheaper. So find those folders first.
+The config's `roots` are the folders that get scanned and watched; what lies outside them is simply left in the backup. Left out, the root is the whole home directory, and that has a cost: the first time the background agent reads Desktop, Documents and Downloads, macOS puts up a permission dialog for each, and it does so again after every upgrade (the program is not signed with a Developer ID, so each version is a new program to macOS). Naming the folders that hold projects avoids the dialogs and makes every scan cheaper.
+
+Do not ask the user where their projects are before looking. Look first, then ask once.
 
 See where git repositories are, without entering the folders macOS guards:
 
@@ -77,43 +88,54 @@ find ~ -maxdepth 6 \( -path ~/Library -o -path ~/.Trash -o -path ~/Desktop -o -p
   -o -type d -name .git -print 2>/dev/null | sed "s|^$HOME/||" | cut -d/ -f1 | sort | uniq -c | sort -rn
 ```
 
-Each line is a folder directly under the home directory and the number of repositories found in it.
+Each line is a folder directly under the home directory and the number of repositories found in it, looking six levels down (enough for `~/ghq/github.com/owner/repo`).
 
 - Take the folders that hold the user's own projects (`code`, `src`, `dev`, `work`, `ghq`, `Developer`, …). A folder that is itself a repository can be a root.
-- Leave out hidden folders such as `.config` or `.oh-my-zsh`: those are tools that happen to be git checkouts.
+- Leave out what is a tool rather than a project: hidden folders such as `.config` or `.oh-my-zsh`, and SDKs or package managers living in the home directory (`go`, `flutter`, `miniconda3`, …). A line reading `.git` means the home directory itself is a repository: ignore it.
 - If step 1 showed a config with `roots`, that is the user's earlier choice: start from it.
 - Do not change the command to look inside Desktop, Documents or Downloads: that is what puts dialogs on the screen. The question below covers them.
-- If you are unsure about a folder, or the command found nothing, do not guess: put it to the user in the question.
+- If you are unsure about a folder, or the command found nothing, do not guess and do not fall back to the whole home directory: put it to the user in the question.
 
-Now look at what would happen in those folders. This changes nothing and needs no config:
+Now look at what would happen in those folders. This writes nothing, and no config need exist:
 
 ```sh
 time-machine-excluder scan --dry-run ~/code ~/work
 ```
 
-Lines beginning `would exclude` are directories that would be left out of backups; lines beginning `kept` are ones that match but stay (a committed `vendor/`, say, because git tracks files in it). A summary follows, such as `12 would be excluded, 0 already excluded, 1 kept, 0 failed (3050 directories in 0.08s)`. With `--json` the same comes as `records`, each with a `path`, an `action` (`would_exclude`, `kept`, …) and a `detail`. `du -sh <dir>` on a few of them tells you how much space is at stake.
+- Lines beginning `would exclude` are directories that would be left out of backups.
+- Lines beginning `kept` match but stay: a committed `vendor/`, say, because git tracks files in it.
+- A summary follows, such as `12 would be excluded, 0 already excluded, 1 kept, 0 failed (3050 directories in 0.08s)`, and sometimes a line about matching directories outside git repositories, which are left alone on purpose.
+- With `--json` the same comes as `records`, each with a `path`, an `action` (`would_exclude`, `kept`, …) and a `detail`.
+- `du -sh <dir>` on a few of them tells you how much space is at stake.
 
 **Ask the user**, and wait for the answer. Tell them:
 
-- which folders you chose, and that you did not look inside Desktop, Documents and Downloads (projects there can be covered too, at the price of one permission dialog per folder);
-- how many directories would be left out of future backups, with a few examples (the whole list if it is short). Nothing is deleted, and it can be undone;
-- that on a yes you will mark them and start a background agent that does the same for new ones from now on.
+- which folders you chose, and that you did not look inside Desktop, Documents and Downloads. Projects there can be covered too, at the price of permission dialogs for each such folder (for the terminal now, for the background agent later, and for the agent again after each upgrade);
+- how many directories would be left out of future backups, with a few examples and their sizes (the whole list if it is short). Nothing is deleted, and it can be undone;
+- that the tool is young: its README says what has not been verified yet;
+- that on a yes you will mark those directories and start a background agent that does the same for new ones from now on.
 
-Then:
+Then ask whether to go ahead with those folders.
 
 - They name other folders: run the dry run again with those.
-- Something in the list does not look like a dependency, build or cache directory: point it out. A `keep` entry in the config leaves a directory in the backup for good.
+- Something in the list does not look like a dependency, build or cache directory: point it out. A line such as `keep = ["~/code/legacy"]` in the config leaves a directory in the backup for good.
 - They say no: stop here. Leave the program installed, write no config, start no agent, and tell them this guide picks up at step 3 whenever they want.
 
 ## 4. Write the config and exclude what is there
 
-With the folders the user agreed to (if a config exists already, change only its `roots`):
+With the folders the user agreed to. If there is no config yet:
 
 ```sh
 mkdir -p ~/.config/time-machine-excluder
 printf 'roots = ["~/code", "~/work"]\n' > ~/.config/time-machine-excluder/config.toml
-time-machine-excluder scan                    # exit status 0; the summary ends in "0 failed"
-time-machine-excluder list --sizes | tail -1  # e.g. "12 excluded directories, 12 set by time-machine-excluder, 3.4 GB kept out of backups"
+```
+
+If there is one, do not run that `printf`: it would replace the file. Edit its `roots` line and leave the rest as it is.
+
+```sh
+time-machine-excluder scan                    # exit status 0; the summary says "0 failed"
+time-machine-excluder list --mine --sizes | grep 'excluded director'
+# e.g. "12 excluded directories, 12 set by time-machine-excluder, 3.4 GB kept out of backups"
 ```
 
 To see for yourself that Time Machine agrees, pick one of the directories: `tmutil isexcluded <dir>` prints `[Excluded]`.
@@ -127,7 +149,7 @@ brew services start time-machine-excluder     # installed with Homebrew (`brew l
 # time-machine-excluder service install       # installed any other way
 ```
 
-Use the one that matches how the program was installed, never both: they set up the same agent. macOS may show a "Background Items Added" notification; that is this agent.
+Both set up the same agent under the same label, so there is only ever one. Use the one that matches how the program was installed, so that upgrading and removing it go through the same tool. macOS may show a "Background Items Added" notification; that is this agent.
 
 ## 6. Check
 
@@ -138,35 +160,36 @@ time-machine-excluder service status          # "The agent is running (pid N)." 
 
 - The log shown by `service status` should end with a line reading `watching` followed by the folders.
 - `doctor` printing "no backup disk is configured" is a remark, not a problem: the exit status is still 0 and the last line still "No problems found.". The exclusions take effect once Time Machine has a disk.
-- If `service status` reports a state other than `running` right after the start, wait a few seconds and ask again.
-- If the log has a line beginning `macOS does not let time-machine-excluder read`, the user declined, or has not answered, a permission dialog for the folder it names. You cannot grant that for them. Tell them: either they allow it under System Settings > Privacy & Security > Files and Folders, or that folder comes out of `roots`.
+- If `service status` reports a state other than `running` right after the start, wait a few seconds and ask again. If it is still not running after a minute, show the user the log and stop.
+- The program's own hints say `time-machine-excluder service install`. Under Homebrew read that as `brew services restart time-machine-excluder`; under Home Manager, as a rebuild.
+- If the log has a line beginning `macOS does not let time-machine-excluder read`, the user declined, or has not answered, a permission dialog for the folder it names. You cannot grant that for them. Tell them the choice: allow it under System Settings > Privacy & Security > Files and Folders and have the agent restarted, or leave that folder out (take it out of `roots`, or list it under `skip`).
 
 ## 7. Tell the user
 
 Keep it short:
 
-- what is installed and that the agent is running;
+- what is installed, from where (Homebrew and the tap `nakanoasaservice/tap`, the release binary in `~/.local/bin`, or their nix configuration), and that the agent is running. If `~/.local/bin` is not on their `PATH`, say so;
 - which folders are covered, how many directories were excluded and how much space that keeps out of backups;
 - this concerns future backups: what is already backed up stays as it is, and no disk space was freed;
 - if `doctor` said so: no backup disk is configured yet;
-- the config is `~/.config/time-machine-excluder/config.toml`, and the agent takes up changes to it by itself. Global caches such as `~/.npm/_cacache` can be excluded as well (`[caches] builtin = true`); that is off unless they want it;
-- `time-machine-excluder why <dir>` explains any single decision;
+- the config is `~/.config/time-machine-excluder/config.toml`, and the agent takes up changes to it by itself. Before taking a folder out of `roots` later, undo the exclusions in it: afterwards `list` and `undo --all` no longer look there;
+- global caches such as `~/.npm/_cacache` can be excluded as well (`[caches] builtin = true`); that is off unless they want it;
+- `time-machine-excluder why <dir>` explains any single decision, and `time-machine-excluder service status` shows the agent's log;
 - to undo one directory: `time-machine-excluder undo <dir>`. To undo everything: stop the agent the way it was started (`brew services stop time-machine-excluder`, or `time-machine-excluder service uninstall`), then `time-machine-excluder undo --all`;
-- after `brew upgrade`, `brew services restart time-machine-excluder` puts the new version to work;
-- the project is young: the README's "Limitations" says what has not been verified yet.
+- after `brew upgrade`, `brew services restart time-machine-excluder` puts the new version to work.
 
 ## With Home Manager
 
-On a Mac whose configuration uses Home Manager, add the flake's module to that configuration instead of installing any other way. This edits the user's configuration repository and ends in a rebuild.
+On a Mac whose configuration uses Home Manager, the tool belongs in that configuration: its flake has a module that installs the program, writes the config and runs the agent. This edits the user's configuration repository and ends in a rebuild.
 
-1. Find the configuration: `~/.config/nix-darwin`, `~/.config/home-manager` and a `dotfiles` repository are the usual places. Ask if it is not obvious.
-2. Choose the folders and ask the user as in step 3, adding that you will edit that configuration and that a rebuild follows. The dry run works without installing (it builds the program from source the first time, which takes a few minutes):
+1. **Find the configuration.** The usual places are `~/.config/nix-darwin`, `~/.config/home-manager`, `/etc/nix-darwin` and a `dotfiles` repository; `grep -rl home-manager <dir> --include='*.nix'` shows whether it uses Home Manager. Ask if it is not obvious. If the configuration is not a flake, do not improvise: go back to step 2, install the release binary, and tell the user why.
+2. **Choose the folders and ask** as in step 3, adding that you will edit that configuration and that a rebuild follows. The dry run works without installing; it needs flakes enabled, and the first time it builds the program from source, which takes a few minutes:
 
    ```sh
    nix run github:nakanoasaservice/time-machine-excluder -- scan --dry-run ~/code ~/work
    ```
 
-3. Add the input and the module, fitted to how the configuration is written (how it passes `inputs` around; with Home Manager inside nix-darwin, the module goes under `home-manager.users.<name>`):
+3. **Add the input and the module**, fitted to how the configuration is written. With Home Manager inside nix-darwin the module goes under `home-manager.users.<name>`, and `inputs` has to be in reach there (the flake's `outputs` arguments, or `extraSpecialArgs`).
 
    ```nix
    # flake.nix, inputs
@@ -186,19 +209,22 @@ On a Mac whose configuration uses Home Manager, add the flake's module to that c
    };
    ```
 
-   Do not write `config.toml` yourself: the module does. One that is already at `~/.config/time-machine-excluder/config.toml` is in Home Manager's way unless it is set to back such files up (`backupFileExtension`); otherwise move it aside. A copy installed with Homebrew should go first (`brew services stop time-machine-excluder`, `brew uninstall time-machine-excluder`).
+   - Do not write `config.toml` yourself: the module does. If one exists at `~/.config/time-machine-excluder/config.toml`, carry its keys over into `settings`; the file itself is in Home Manager's way unless that is set to back such files up (`backupFileExtension`), so otherwise rename it.
+   - If a copy was installed with Homebrew, tell the user it should be removed (`brew services stop time-machine-excluder`, `brew uninstall time-machine-excluder`) and do so on their yes.
+   - The lock file gains an entry for the new input. Do not commit or push in the user's repository unless they ask.
 
-4. Rebuild. `home-manager switch --flake …` needs no password and you may run it; `darwin-rebuild switch --flake …` needs `sudo`, so the user runs that one. The module installs the program, writes the config and starts the agent: do not run `service install` or `brew services`. Do not commit or push in the user's repository unless they ask.
-5. Continue with step 6. The agent scanned when it started; `time-machine-excluder list --sizes | tail -1` gives the numbers for step 7.
+4. **Check the edit, then rebuild.** A build without activation needs no password and shows whether the edit is sound: `nix build --no-link <flake>#darwinConfigurations.<host>.system` (or `…#homeConfigurations.<name>.activationPackage`). If it fails because the configuration's nixpkgs is too old to build the program (it needs Rust 1.88 or later), drop the `follows` line. Then `home-manager switch --flake …` needs no password and you may run it; `darwin-rebuild switch --flake …` needs `sudo`, so ask the user to run their usual rebuild and wait. Do not run `service install` or `brew services`: the rebuild starts the agent.
+5. **Continue with step 6.** The program is in `/etc/profiles/per-user/$USER/bin` or `~/.nix-profile/bin` if your shell does not find it yet. The agent scanned when it started; `time-machine-excluder list --mine --sizes | grep 'excluded director'` gives the numbers for step 7.
 
 ## If something goes wrong
 
 | What you see | What it means |
 | --- | --- |
 | `scan` excludes nothing | Rules only apply inside git repositories, and the projects may not be repositories. `repos_only = false` changes that, but it also takes in the `node_modules` of every installed tool under the roots: explain it and let the user decide. |
+| `doctor` says git was not found | See "No git" in step 1. Until there is a git, directories inside repositories are kept in the backup. |
 | `none of the configured roots exist` | A path in `roots` is wrong. Paths must be absolute or start with `~/`. |
 | An error naming a key in the config | Unknown keys are errors. `config.example.toml` lists the valid ones. |
-| `Operation not permitted`, or `doctor` reports a folder blocked by privacy protection | The shell is sandboxed, or the terminal has no access to that folder. See the ground rules; a folder the user does not want to grant access to comes out of `roots`. |
-| `brew services start` fails with a bootstrap error | Run it again once. If an agent was set up earlier with `service install`, run `time-machine-excluder service uninstall` first. |
+| `Operation not permitted`, or `doctor` reports a folder blocked by privacy protection | The shell is sandboxed, or the terminal has no access to that folder. See the ground rules; a folder the user does not want to grant access to stays out of `roots`. |
+| `brew services start` fails with a bootstrap error | Run it again once. If it still fails, show the user the error and stop. |
 
 Everything else about the program (how it decides, all commands, configuration keys, limitations) is in the [README](README.md).

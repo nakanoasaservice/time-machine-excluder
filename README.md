@@ -10,9 +10,11 @@ It is a successor in spirit to [asimov](https://github.com/AsimovMac/asimov), bu
 
 Status: early. The core is tested, but it has not yet been run against a real Time Machine destination by its author. See [Limitations](#limitations).
 
-> **Setting it up with an AI assistant:** hand it the link to this repository and ask it to set the tool up. [SETUP.md](SETUP.md) has the steps for it to follow, from choosing the folders to cover to checking that the agent runs. If you are that assistant, follow SETUP.md rather than piecing the steps together from this page.
+## Setup
 
-## Quick start
+[SETUP.md](SETUP.md) is the complete procedure: installing, choosing the folders to cover, a dry run, starting the background agent and checking that it all works. It is written so that an AI assistant can carry it out from start to finish; handing one the link to this repository and asking it to set the tool up is enough.
+
+In short, for someone at the keyboard, with Homebrew and projects in `~/code`:
 
 ```sh
 brew install nakanoasaservice/tap/time-machine-excluder
@@ -47,7 +49,7 @@ brew install nakanoasaservice/tap/time-machine-excluder
 
 Or build it with Cargo (see [Building](#building)) and put the binary somewhere permanent.
 
-Under Homebrew, `brew services start time-machine-excluder` runs the same background agent as `time-machine-excluder service install`, under the same name: use one or the other. After `brew upgrade`, `brew services restart time-machine-excluder` puts the new version to work.
+Under Homebrew, `brew services start time-machine-excluder` runs the same background agent as `time-machine-excluder service install`, under the same name (`time-machine-excluder.agent`), so there is only ever one. Started that way it logs to `$(brew --prefix)/var/log/time-machine-excluder.log`; `time-machine-excluder service status` shows the right log either way. After `brew upgrade`, `brew services restart time-machine-excluder` puts the new version to work.
 
 ### Home Manager
 
@@ -182,7 +184,7 @@ time-machine-excluder service uninstall # or `brew services stop time-machine-ex
 time-machine-excluder undo --all        # removes only exclusions time-machine-excluder set; others are left alone
 ```
 
-What is left is the program itself (`brew uninstall time-machine-excluder`), the config file and the log. There is no cache and no state file.
+What is left is the program itself (`brew uninstall time-machine-excluder`, and `brew untap nakanoasaservice/tap` if nothing else comes from there), the config file and the log. There is no cache and no state file.
 
 `list` and `undo --all` look where the config's `roots` point. An exclusion made in a folder that is no longer among them stays, out of their sight: undo before narrowing `roots`, or name the directory (`undo <dir>`).
 
