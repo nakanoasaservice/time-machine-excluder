@@ -52,6 +52,7 @@ pub enum KeepWhy {
     OutsideRepo,
     Tracked,
     GitUnknown(String),
+    GitBusy,
 }
 
 impl KeepWhy {
@@ -62,7 +63,13 @@ impl KeepWhy {
             KeepWhy::OutsideRepo => "not inside a git repository (`repos_only = false` in the config lifts this)".into(),
             KeepWhy::Tracked => "contains files tracked by git".into(),
             KeepWhy::GitUnknown(e) => format!("inside a git repository, but git could not be asked: {e}"),
+            KeepWhy::GitBusy => "inside a git repository that is in the middle of an operation (its index is locked)".into(),
         }
+    }
+
+    /// Kept only because git had no answer yet; asking again may settle it.
+    pub fn is_undecided(&self) -> bool {
+        matches!(self, KeepWhy::GitUnknown(_) | KeepWhy::GitBusy)
     }
 }
 
@@ -132,12 +139,21 @@ pub struct Record {
 pub struct Engine {
     pub cfg: Config,
     pub git: Git,
+    /// Threads a directory walk may use. More is not better: measured on a
+    /// 10-core Mac, a pass over 16,000 directories takes 0.15 s and 0.6 s of
+    /// CPU with 4 threads, but 0.21 s and 1.8 s of CPU with 10, which mostly
+    /// wait on each other inside the kernel.
+    pub walk_threads: usize,
 }
+
+/// See [`Engine::walk_threads`].
+const WALK_THREADS: usize = 4;
 
 impl Engine {
     pub fn new(cfg: Config) -> Engine {
         let git = Git::locate(cfg.git.as_deref());
-        Engine { cfg, git }
+        let walk_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(WALK_THREADS);
+        Engine { cfg, git, walk_threads }
     }
 
     /// Does `dir` look disposable? Pure pattern matching, no policy.
@@ -194,6 +210,7 @@ impl Engine {
                 match self.git.tracking(dir) {
                     Tracking::Tracked => return Verdict::Kept { reason, why: KeepWhy::Tracked },
                     Tracking::Unknown(e) => return Verdict::Kept { reason, why: KeepWhy::GitUnknown(e) },
+                    Tracking::Busy => return Verdict::Kept { reason, why: KeepWhy::GitBusy },
                     Tracking::NotARepo | Tracking::Untracked => {}
                 }
             }

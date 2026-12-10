@@ -19,6 +19,11 @@ pub enum Tracking {
     Tracked,
     /// Inside a work tree but git could not answer; treated as "keep".
     Unknown(String),
+    /// Inside a work tree whose index git is rewriting right now (a checkout,
+    /// clone, merge, ...). Until that finishes the index describes the tree as
+    /// it was before: a directory the checkout has just written is not in it
+    /// yet. Treated as "keep", and worth asking again a moment later.
+    Busy,
 }
 
 #[derive(Debug)]
@@ -71,9 +76,24 @@ impl Git {
         dir.ancestors().skip(1).find(|a| a.join(".git").symlink_metadata().is_ok())
     }
 
+    /// Where the repository behind `work_tree` lives: `.git` itself, or the
+    /// directory a worktree's or submodule's `.git` file points to.
+    fn git_dir(work_tree: &Path) -> Option<PathBuf> {
+        let dot_git = work_tree.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        Some(work_tree.join(target))
+    }
+
     pub fn tracking(&self, dir: &Path) -> Tracking {
-        if Self::work_tree_of(dir).is_none() {
+        let Some(work_tree) = Self::work_tree_of(dir) else {
             return Tracking::NotARepo;
+        };
+        if Self::git_dir(work_tree).is_some_and(|git_dir| git_dir.join("index.lock").exists()) {
+            return Tracking::Busy;
         }
         let (Some(bin), Some(parent), Some(name)) = (&self.bin, dir.parent(), dir.file_name()) else {
             return Tracking::Unknown("git was not found".into());
@@ -132,6 +152,29 @@ mod tests {
         assert_eq!(g.tracking(&repo.join("vendor")), Tracking::Tracked);
         assert_eq!(g.tracking(&repo.join("node_modules")), Tracking::Untracked);
         assert_eq!(Git::work_tree_of(&repo.join("node_modules")), Some(repo.as_path()));
+    }
+
+    #[test]
+    fn a_repository_git_is_rewriting_is_busy() {
+        let g = Git::locate(None);
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        fs::create_dir_all(repo.join("dist")).unwrap();
+        fs::write(repo.join("dist/app.js"), "").unwrap();
+        git(&repo, &["init", "-q"]);
+        // What a checkout that brings in a committed dist/ looks like half way.
+        fs::write(repo.join(".git/index.lock"), "").unwrap();
+        assert_eq!(g.tracking(&repo.join("dist")), Tracking::Busy);
+        fs::remove_file(repo.join(".git/index.lock")).unwrap();
+        assert_eq!(g.tracking(&repo.join("dist")), Tracking::Untracked);
+
+        // A linked worktree keeps its index where its `.git` file points.
+        let (linked, its_git_dir) = (t.path().join("linked"), t.path().join("elsewhere"));
+        fs::create_dir_all(linked.join("dist")).unwrap();
+        fs::create_dir_all(&its_git_dir).unwrap();
+        fs::write(linked.join(".git"), format!("gitdir: {}\n", its_git_dir.display())).unwrap();
+        fs::write(its_git_dir.join("index.lock"), "").unwrap();
+        assert_eq!(g.tracking(&linked.join("dist")), Tracking::Busy);
     }
 
     #[test]

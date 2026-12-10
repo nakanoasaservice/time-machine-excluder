@@ -22,6 +22,8 @@ pub struct ScanReport {
     pub covered: Vec<PathBuf>,
     pub dirs: usize,
     pub unreadable: Vec<PathBuf>,
+    /// Matches kept only because git had no answer (see `KeepWhy::is_undecided`).
+    pub undecided: Vec<PathBuf>,
     pub elapsed: Duration,
 }
 
@@ -37,14 +39,14 @@ impl ScanReport {
 /// visitor sees a directory the walker has already opened it, and merely
 /// opening Desktop, Documents or Downloads makes macOS show a permission
 /// dialog and blocks until someone answers it.
-fn walker(roots: &[PathBuf], closed: Vec<PathBuf>) -> Option<WalkParallel> {
+fn walker(roots: &[PathBuf], closed: Vec<PathBuf>, threads: usize) -> Option<WalkParallel> {
     let (first, rest) = roots.split_first()?;
     let mut builder = WalkBuilder::new(first);
     for root in rest {
         builder.add(root);
     }
     // No gitignore handling, hidden directories included, stay on one volume.
-    builder.standard_filters(false).follow_links(false).same_file_system(true);
+    builder.standard_filters(false).follow_links(false).same_file_system(true).threads(threads.max(1));
     if !closed.is_empty() {
         builder.filter_entry(move |entry| !closed.iter().any(|c| c == entry.path()));
     }
@@ -82,6 +84,7 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
     let records = Mutex::new(Vec::new());
     let covered = Mutex::new(Vec::new());
     let unreadable = Mutex::new(Vec::new());
+    let undecided = Mutex::new(Vec::new());
     let dirs = AtomicUsize::new(0);
 
     let note = |rec: Record| {
@@ -111,9 +114,9 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
     }
 
     let closed = cfg.skip.iter().chain(defer).cloned().collect();
-    if let Some(walker) = walker(&walk_roots, closed) {
+    if let Some(walker) = walker(&walk_roots, closed, engine.walk_threads) {
         walker.run(|| {
-            let (note, covered, unreadable, dirs) = (&note, &covered, &unreadable, &dirs);
+            let (note, covered, unreadable, undecided, dirs) = (&note, &covered, &unreadable, &undecided, &dirs);
             Box::new(move |entry| {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -150,7 +153,11 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
                     // A committed vendor/ can still contain real dependency directories.
                     // (Everything else that is kept, including matches outside
                     // repositories, is pruned: nothing below it would be touched.)
-                    Verdict::Kept { why: KeepWhy::Tracked | KeepWhy::GitUnknown(_), .. } => Continue,
+                    Verdict::Kept { why: KeepWhy::Tracked, .. } => Continue,
+                    Verdict::Kept { why, .. } if why.is_undecided() => {
+                        undecided.lock().unwrap().push(path.to_path_buf());
+                        Continue
+                    }
                     _ => Skip,
                 };
                 note(engine.apply(path, verdict, dry_run));
@@ -163,7 +170,14 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
     records.sort_by(|a, b| a.path.cmp(&b.path));
     let mut unreadable = unreadable.into_inner().unwrap();
     unreadable.sort();
-    ScanReport { records, covered: covered.into_inner().unwrap(), dirs: dirs.load(Relaxed), unreadable, elapsed: started.elapsed() }
+    ScanReport {
+        records,
+        covered: covered.into_inner().unwrap(),
+        dirs: dirs.load(Relaxed),
+        unreadable,
+        undecided: undecided.into_inner().unwrap(),
+        elapsed: started.elapsed(),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -198,7 +212,7 @@ pub fn footprint(engine: &Engine, roots: &[PathBuf]) -> Footprint {
     let listed =
         |path: &Path| Listed { path: path.to_path_buf(), managed: exclusion::managed_by(path), matches: engine.classify(path).map(|r| r.label()), bytes: None };
 
-    if let Some(walker) = walker(roots, cfg.skip.clone()) {
+    if let Some(walker) = walker(roots, cfg.skip.clone(), engine.walk_threads) {
         walker.run(|| {
             let (excluded, keep_marked, unreadable, listed) = (&excluded, &keep_marked, &unreadable, &listed);
             Box::new(move |entry| {

@@ -32,7 +32,7 @@ use objc2_core_services::{
     kFSEventStreamEventFlagUserDropped,
 };
 
-use crate::engine::{Action, Engine};
+use crate::engine::{Action, Engine, Verdict};
 use crate::exclusion;
 use crate::rules::CACHEDIR_TAG;
 use crate::scan::{self, ScanReport};
@@ -44,11 +44,17 @@ const SINCE_NOW: FSEventStreamEventId = u64::MAX;
 const LATENCY: f64 = 0.3;
 /// FSEvents accepts at most this many exclusion paths per stream.
 const MAX_EXCLUSION_PATHS: usize = 8;
+/// Threads for the agent's own scans: it is in no hurry, and two cost a
+/// little less CPU than four.
+const WALK_THREADS: usize = 2;
 /// How long a gate may take to answer before the log says what it is waiting for.
 const GATE_PATIENCE: Duration = Duration::from_secs(3);
-/// FSEvents reports dropped events in bursts (deleting a large tree produces
-/// several in a row). They are collected for this long and answered with one rescan.
-const RESCAN_DELAY: Duration = Duration::from_secs(2);
+/// FSEvents reports dropped events in bursts: deleting a large tree produces a
+/// report every fraction of a second for as long as it takes. One rescan
+/// answers them all, once no report has arrived for this long ...
+const RESCAN_QUIET: Duration = Duration::from_secs(2);
+/// ... or this long after the first one, if they keep coming.
+const RESCAN_MAX_WAIT: Duration = Duration::from_secs(30);
 
 const LOST: u32 = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped;
 const NOISE: u32 = kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount | kFSEventStreamEventFlagHistoryDone;
@@ -60,8 +66,8 @@ enum Msg {
     Dir(PathBuf),
     /// A sentinel file appeared: its sibling directories may now match.
     Sentinel { parent: PathBuf, name: String },
-    /// FSEvents lost events below this path.
-    Rescan(PathBuf),
+    /// FSEvents lost events below this path. The flags say who dropped them.
+    Rescan(PathBuf, u32),
     /// A `.git` appeared here: with `repos_only`, matches below it now count.
     NewRepo(PathBuf),
 }
@@ -86,10 +92,61 @@ struct Gate {
     scanning: bool,
 }
 
+/// Git sometimes has no answer yet (a repository being initialised, an index
+/// locked by a checkout). The directory is looked at again after this long,
+/// then after twice as long, and so on ...
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// ... this many times (about a minute in all) before the daily scan takes over.
+const RETRY_ATTEMPTS: u8 = 6;
+
+/// A directory to look at again.
+struct Retry {
+    path: PathBuf,
+    due: Instant,
+    /// How many retries came before this one.
+    attempt: u8,
+}
+
+/// Reports of dropped events waiting for their rescan.
+#[derive(Default)]
+struct Dropped {
+    /// The trees to rescan, none inside another.
+    trees: Vec<PathBuf>,
+    reports: usize,
+    flags: u32,
+    first: Option<Instant>,
+    /// When to rescan.
+    due: Option<Instant>,
+}
+
+impl Dropped {
+    fn add(&mut self, path: PathBuf, flags: u32, now: Instant) {
+        if !self.trees.iter().any(|tree| path.starts_with(tree)) {
+            self.trees.retain(|tree| !tree.starts_with(&path));
+            self.trees.push(path);
+        }
+        self.reports += 1;
+        self.flags |= flags;
+        let first = *self.first.get_or_insert(now);
+        self.due = Some((now + RESCAN_QUIET).min(first + RESCAN_MAX_WAIT));
+    }
+
+    /// Where the events were lost, as far as FSEvents says. Neither is
+    /// unusual: creating or deleting some 20,000 files at once is enough.
+    fn cause(&self) -> &'static str {
+        match (self.flags & kFSEventStreamEventFlagKernelDropped != 0, self.flags & kFSEventStreamEventFlagUserDropped != 0) {
+            (true, true) => "buffers overflowed in the kernel and in the FSEvents daemon",
+            (true, false) => "the kernel's buffer overflowed",
+            (false, true) => "the FSEvents daemon's buffer overflowed",
+            (false, false) => "FSEvents merged them",
+        }
+    }
+}
+
 /// Decide from the path and flags alone whether an event can matter.
 fn triage(engine: &Engine, path: &Path, flags: u32) -> Option<Msg> {
     if flags & LOST != 0 {
-        return Some(Msg::Rescan(path.to_path_buf()));
+        return Some(Msg::Rescan(path.to_path_buf(), flags & LOST));
     }
     if flags & NOISE != 0 {
         return None;
@@ -203,9 +260,8 @@ struct Watcher {
     outside: HashSet<PathBuf>,
     reported_kept: HashSet<PathBuf>,
     gates: HashMap<PathBuf, Gate>,
-    /// Trees FSEvents lost events for, rescanned together at `rescan_at`.
-    rescans: Vec<PathBuf>,
-    rescan_at: Option<Instant>,
+    dropped: Dropped,
+    retries: Vec<Retry>,
 }
 
 impl Watcher {
@@ -219,8 +275,8 @@ impl Watcher {
             outside: HashSet::new(),
             reported_kept: HashSet::new(),
             gates,
-            rescans: Vec::new(),
-            rescan_at: None,
+            dropped: Dropped::default(),
+            retries: Vec::new(),
         }
     }
 
@@ -298,12 +354,13 @@ impl Watcher {
     }
 
     /// Rescan the trees FSEvents lost events for.
-    fn run_queued_rescans(&mut self) {
-        self.rescan_at = None;
-        for path in std::mem::take(&mut self.rescans) {
-            log(format!("events were dropped below {}, rescanning it", self.engine.cfg.display(&path)));
+    fn rescan_dropped(&mut self) {
+        let dropped = std::mem::take(&mut self.dropped);
+        let reports = if dropped.reports == 1 { "1 report".to_string() } else { format!("{} reports", dropped.reports) };
+        for path in &dropped.trees {
+            log(format!("events were dropped below {} ({reports}: {}), rescanning it", self.engine.cfg.display(path), dropped.cause()));
             if path.is_dir() {
-                self.scan_tree(&[path], false, true);
+                self.scan_tree(std::slice::from_ref(path), false, true);
             }
         }
     }
@@ -353,14 +410,49 @@ impl Watcher {
         }
         self.outside.extend(report.records.iter().filter(|r| r.action == Action::OutsideRepo).map(|r| r.path.clone()));
         self.covered.extend(report.covered);
+        for path in report.undecided {
+            self.retry_later(&path, 0);
+        }
+    }
+
+    /// Queue another look at `path` unless it has had its share. Returns
+    /// whether one is (now or already) queued.
+    fn retry_later(&mut self, path: &Path, attempt: u8) -> bool {
+        if self.retries.iter().any(|r| r.path == path) {
+            return true;
+        }
+        if attempt >= RETRY_ATTEMPTS {
+            return false;
+        }
+        self.retries.push(Retry { path: path.to_path_buf(), due: Instant::now() + RETRY_FIRST * (1 << attempt), attempt });
+        true
+    }
+
+    fn next_retry(&self) -> Option<Instant> {
+        self.retries.iter().map(|r| r.due).min()
+    }
+
+    fn run_due_retries(&mut self, now: Instant) {
+        let (due, waiting): (Vec<Retry>, Vec<Retry>) = std::mem::take(&mut self.retries).into_iter().partition(|r| r.due <= now);
+        self.retries = waiting;
+        for retry in due {
+            self.consider_again(&retry.path, retry.attempt + 1);
+        }
     }
 
     fn consider(&mut self, path: &Path) {
+        self.consider_again(path, 0);
+    }
+
+    /// `attempt` counts the earlier looks that ended without an answer from git.
+    fn consider_again(&mut self, path: &Path, attempt: u8) {
         let cfg = &self.engine.cfg;
         if cfg.is_skipped(path) || self.behind_closed_gate(path) || self.inside_settled(path) {
             return;
         }
-        let rec = self.engine.handle(path, self.dry_run);
+        let verdict = self.engine.verdict(path, true);
+        let undecided = matches!(&verdict, Verdict::Kept { why, .. } if why.is_undecided());
+        let rec = self.engine.apply(path, verdict, self.dry_run);
         if rec.action != Action::OutsideRepo {
             self.outside.remove(path);
         }
@@ -384,8 +476,14 @@ impl Watcher {
                     self.outside.insert(path.to_path_buf());
                 } else if other == Action::Failed {
                     log(format!("FAILED {}: {}", cfg.display(path), rec.detail.as_deref().unwrap_or("")));
-                } else if other == Action::Kept && self.reported_kept.insert(path.to_path_buf()) {
-                    log(format!("kept {} [{}]", cfg.display(path), rec.detail.as_deref().unwrap_or("")));
+                } else if other == Action::Kept {
+                    // Git may just be in the middle of something: say nothing yet.
+                    if undecided && self.retry_later(path, attempt) {
+                        return;
+                    }
+                    if self.reported_kept.insert(path.to_path_buf()) {
+                        log(format!("kept {} [{}]", cfg.display(path), rec.detail.as_deref().unwrap_or("")));
+                    }
                 }
             }
         }
@@ -404,16 +502,12 @@ impl Watcher {
                     self.consider(&parent.join(dir));
                 }
             }
-            Msg::Rescan(path) => {
+            Msg::Rescan(path, flags) => {
                 if cfg.is_skipped(&path) || self.behind_closed_gate(&path) {
                     return;
                 }
-                // Not now: more of these usually follow (see RESCAN_DELAY).
-                if !self.rescans.iter().any(|queued| path.starts_with(queued)) {
-                    self.rescans.retain(|queued| !queued.starts_with(&path));
-                    self.rescans.push(path);
-                }
-                self.rescan_at.get_or_insert(Instant::now() + RESCAN_DELAY);
+                // Not now: more of these usually follow (see RESCAN_QUIET).
+                self.dropped.add(path, flags, Instant::now());
             }
             Msg::NewRepo(path) => {
                 let settled = self.covered.contains(&path) || self.inside_settled(&path);
@@ -428,7 +522,8 @@ impl Watcher {
     }
 }
 
-pub fn run(engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
+pub fn run(mut engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
+    engine.walk_threads = engine.walk_threads.min(WALK_THREADS);
     // The engine is shared with the FSEvents callback for the life of the process.
     let engine: &'static Engine = Box::leak(Box::new(engine));
     let cfg = &engine.cfg;
@@ -463,14 +558,15 @@ pub fn run(engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
             watcher.covered.clear();
             watcher.outside.clear();
             watcher.reported_kept.clear();
-            watcher.rescans.clear();
-            watcher.rescan_at = None;
+            watcher.dropped = Dropped::default();
+            watcher.retries.clear();
             watcher.scan_tree(&cfg.roots, true, true);
             next_scan = Instant::now() + interval;
-        } else if watcher.rescan_at.is_some_and(|at| now >= at) {
-            watcher.run_queued_rescans();
+        } else if watcher.dropped.due.is_some_and(|at| now >= at) {
+            watcher.rescan_dropped();
         }
-        let deadline = [patience, watcher.rescan_at].into_iter().flatten().fold(next_scan, Instant::min);
+        watcher.run_due_retries(now);
+        let deadline = [patience, watcher.dropped.due, watcher.next_retry()].into_iter().flatten().fold(next_scan, Instant::min);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Input::Fs(msg)) => watcher.handle(msg),
             Ok(Input::Gate(gate, report)) => watcher.gate_scanned(gate, report),
@@ -506,7 +602,9 @@ mod tests {
         assert_eq!(t("/h/app/.mypy_cache/CACHEDIR.TAG", FILE | CREATED), Some(Msg::Dir("/h/app/.mypy_cache".into())));
         assert_eq!(t("/h/app/package.json", FILE | CREATED), Some(Msg::Sentinel { parent: "/h/app".into(), name: "package.json".into() }));
         assert_eq!(t("/h/app/App.csproj", FILE | CREATED), Some(Msg::Sentinel { parent: "/h/app".into(), name: "App.csproj".into() }));
-        assert_eq!(t("/h/app", kFSEventStreamEventFlagMustScanSubDirs), Some(Msg::Rescan("/h/app".into())));
+        assert_eq!(t("/h/app", kFSEventStreamEventFlagMustScanSubDirs), Some(Msg::Rescan("/h/app".into(), kFSEventStreamEventFlagMustScanSubDirs)));
+        let kernel = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped;
+        assert_eq!(t("/h", kernel | DIR | CREATED), Some(Msg::Rescan("/h".into(), kernel)));
         assert_eq!(t("/h/app/.git", DIR | CREATED), Some(Msg::NewRepo("/h/app".into())));
         assert_eq!(t("/h/wt/feature/.git", FILE | CREATED), Some(Msg::NewRepo("/h/wt/feature".into())));
         assert_eq!(t("/h/app/.git", DIR | MODIFIED), None);
@@ -561,7 +659,7 @@ mod tests {
         w.handle(Msg::Dir(home.join("Documents/site/node_modules")));
         w.handle(Msg::Sentinel { parent: home.join("Documents/site"), name: "package.json".into() });
         w.handle(Msg::NewRepo(home.join("Documents/site")));
-        w.handle(Msg::Rescan(docs.clone()));
+        w.handle(Msg::Rescan(docs.clone(), kFSEventStreamEventFlagMustScanSubDirs));
         assert!(!exclusion::is_excluded(&home.join("Documents/site/node_modules")));
         assert!(rx.try_recv().is_err());
         std::fs::create_dir_all(home.join("code/app/.next")).unwrap();
@@ -580,6 +678,56 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_git_cannot_vouch_for_yet_is_looked_at_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let app = home.join("code/app");
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::fs::write(app.join("package.json"), "{}").unwrap();
+        let git = crate::git::Git::locate(None);
+        let init = std::process::Command::new(git.path().expect("tests need git")).arg("-C").arg(&app).args(["init", "-q"]).status().unwrap();
+        assert!(init.success());
+        let engine: &'static Engine = Box::leak(Box::new(Engine::new(Config::from_toml("", &home, home.join("c.toml"), true).unwrap())));
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Watcher::new(engine, false, tx);
+        let (nm, lock) = (app.join("node_modules"), app.join(".git/index.lock"));
+
+        // A checkout is in flight: the index cannot be trusted, so nothing happens yet.
+        std::fs::write(&lock, "").unwrap();
+        w.handle(Msg::Dir(nm.clone()));
+        assert!(!exclusion::is_excluded(&nm));
+        assert_eq!(w.retries.iter().map(|r| (r.path.clone(), r.attempt)).collect::<Vec<_>>(), [(nm.clone(), 0)]);
+        // The same goes for a directory found by a scan, without queueing it twice.
+        w.scan_tree(std::slice::from_ref(&home), false, false);
+        assert_eq!(w.retries.len(), 1);
+
+        // Still locked at the first retry: wait longer.
+        let far = Instant::now() + Duration::from_secs(3600);
+        assert!(w.next_retry().unwrap() < far);
+        w.run_due_retries(far);
+        assert_eq!(w.retries.iter().map(|r| r.attempt).collect::<Vec<_>>(), [1]);
+        assert!(w.retries[0].due > Instant::now() + RETRY_FIRST, "the wait doubles");
+
+        // The checkout is done: the next look settles it.
+        std::fs::remove_file(&lock).unwrap();
+        w.run_due_retries(far);
+        assert!(exclusion::is_excluded(&nm));
+        assert!(w.retries.is_empty());
+
+        // Something that never resolves is given up on, and said so once.
+        let other = home.join("code/other");
+        std::fs::create_dir_all(other.join("node_modules")).unwrap();
+        std::fs::write(other.join("package.json"), "{}").unwrap();
+        std::fs::write(other.join(".git"), "gitdir: /nowhere\n").unwrap();
+        w.handle(Msg::Dir(other.join("node_modules")));
+        for _ in 0..RETRY_ATTEMPTS {
+            assert_eq!(w.retries.len(), 1);
+            w.run_due_retries(far);
+        }
+        assert!(w.retries.is_empty() && w.reported_kept.contains(&other.join("node_modules")));
+    }
+
+    #[test]
     fn a_burst_of_dropped_event_reports_leads_to_one_rescan() {
         let (_tmp, home, engine) = home_with_a_gate();
         let (tx, _rx) = mpsc::channel();
@@ -588,15 +736,33 @@ mod tests {
         assert!(!exclusion::is_excluded(&home.join("code/app/node_modules")));
 
         for path in [home.join("code/app"), home.join("code"), home.join("code/app/node_modules"), home.join("code"), home.join("Documents")] {
-            w.handle(Msg::Rescan(path));
+            w.handle(Msg::Rescan(path, kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped));
         }
-        assert_eq!(w.rescans, [home.join("code")], "nested and repeated reports fold into one; a closed gate is left alone");
-        assert!(w.rescan_at.is_some());
+        assert_eq!(w.dropped.trees, [home.join("code")], "nested and repeated reports fold into one; a closed gate is left alone");
+        assert_eq!((w.dropped.reports, w.dropped.cause()), (4, "the kernel's buffer overflowed"));
+        assert!(w.dropped.due.is_some());
         assert!(!exclusion::is_excluded(&home.join("code/app/node_modules")), "nothing is scanned until the burst is over");
 
-        w.run_queued_rescans();
+        w.rescan_dropped();
         assert!(exclusion::is_excluded(&home.join("code/app/node_modules")));
-        assert!(w.rescans.is_empty() && w.rescan_at.is_none());
+        assert!(w.dropped.trees.is_empty() && w.dropped.due.is_none());
+    }
+
+    #[test]
+    fn the_rescan_waits_for_the_reports_to_stop_but_not_forever() {
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let mut d = Dropped::default();
+        d.add("/h/a".into(), 0, start);
+        assert_eq!(d.due, Some(start + RESCAN_QUIET));
+        // Reports keep coming every second: the rescan keeps moving back ...
+        for i in 1..RESCAN_MAX_WAIT.as_secs() {
+            d.add("/h/a".into(), 0, start + secs(i));
+            assert!(d.due.unwrap() > start + secs(i), "still in the future");
+        }
+        // ... up to a point.
+        assert_eq!(d.due, Some(start + RESCAN_MAX_WAIT));
+        assert_eq!((d.reports as u64, d.cause()), (RESCAN_MAX_WAIT.as_secs(), "FSEvents merged them"));
     }
 
     #[test]

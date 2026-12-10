@@ -34,7 +34,7 @@ A candidate is then **kept in the backup** when any of these holds:
 
 - it is marked to keep (`daneel undo`) or matches a `keep` pattern in the config;
 - it is matched by a rule but is not inside a git repository (`repos_only`, on by default);
-- it contains files tracked by git (`keep_tracked`, on by default), or git cannot be asked.
+- it contains files tracked by git (`keep_tracked`, on by default), or git cannot be asked. While git is in the middle of an operation (a clone, a checkout) its index says nothing reliable about directories that have just appeared, so the agent waits and looks again.
 
 Otherwise daneel sets the exclusion through the documented `NSURLIsExcludedFromBackupKey` resource property, the same call Cargo makes for `target/`. That needs no root, follows the directory when it is moved, and disappears when the directory is deleted.
 
@@ -85,6 +85,8 @@ sentinels = ["codegen.yml"]
 
 Unknown keys and unknown rule ids are errors, not silently ignored.
 
+If your projects live in a few folders, name them in `roots`. Scans get several times cheaper, and with Desktop, Documents and Downloads out of scope macOS has nothing to ask the background agent about.
+
 Five folders in your home directory are never entered: `~/Library` and `~/.Trash` (busy, and mostly excluded by Time Machine itself), and `~/Music`, `~/Pictures` and `~/Movies` (they hold the Photos, Music and TV libraries, and reading those would make macOS ask for access to your photos and media). Naming a root inside one of them turns that one off.
 
 ## The background agent
@@ -93,7 +95,9 @@ Five folders in your home directory are never entered: `~/Library` and `~/.Trash
 
 1. starts listening for events, then runs one full scan;
 2. reacts when a rule-named directory, a sentinel file, a `CACHEDIR.TAG` or a `.git` appears;
-3. rescans a subtree when FSEvents reports dropped events, and everything once a day as a safety net.
+3. rescans when FSEvents reports dropped events, and everything once a day as a safety net.
+
+**What it costs.** Measured under launchd on a 10-core Apple Silicon Mac watching a whole home directory (16,000 directories outside `~/Library`): no CPU at all while nothing changes, about 10 MB of memory, and 0.03 s of CPU for an `npm install` of 11,000 files. Creating or deleting some 20,000 files at once overflows FSEvents' buffers; the agent waits for the burst to end and rescans once, which takes 2 to 3 s of low-priority CPU for a whole home directory and well under a second when `roots` names only your project folders.
 
 **Permission dialogs.** The first time the agent runs, macOS asks whether "daneel" may access Desktop, Documents and Downloads, one dialog each. Allow the ones where you keep projects. The agent reads those three folders apart from everything else, so the rest of your home directory is scanned and watched while the dialogs are still open, and a folder you decline is simply left alone (the log says so). Add them to `skip` if you would rather not be asked.
 

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -252,6 +252,8 @@ sentinels = ["codegen.yml"]
 struct Agent {
     child: Child,
     lines: mpsc::Receiver<String>,
+    /// Everything the agent has logged, for failure messages.
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Agent {
@@ -263,14 +265,17 @@ impl Agent {
         let mut child = watch.stderr(Stdio::piped()).spawn().unwrap();
         let stderr = BufReader::new(child.stderr.take().unwrap());
         let (tx, lines) = mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
         std::thread::spawn(move || {
             for line in stderr.lines().map_while(Result::ok) {
+                seen.lock().unwrap().push(line.clone());
                 if tx.send(line).is_err() {
                     break;
                 }
             }
         });
-        let agent = Agent { child, lines };
+        let agent = Agent { child, lines, log };
         agent.wait_for_log("watching");
         agent
     }
@@ -282,9 +287,25 @@ impl Agent {
             match self.lines.recv_timeout(left) {
                 Ok(line) if line.contains(needle) => return line,
                 Ok(_) => {}
-                Err(_) => panic!("the agent never logged {needle:?}"),
+                Err(_) => panic!("the agent never logged {needle:?}; its log:\n{}", self.log()),
             }
         }
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().unwrap().join("\n")
+    }
+
+    /// Wait for `check` to hold; on timeout, fail with the agent's log.
+    fn eventually(&self, what: &str, check: impl Fn() -> bool) -> Duration {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if check() {
+                return started.elapsed();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for: {what}; the agent's log:\n{}", self.log());
     }
 }
 
@@ -293,17 +314,6 @@ impl Drop for Agent {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn eventually(what: &str, check: impl Fn() -> bool) -> Duration {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
-        if check() {
-            return started.elapsed();
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("timed out waiting for: {what}");
 }
 
 #[test]
@@ -319,7 +329,7 @@ fn watch_excludes_directories_as_they_appear() {
     s.file("web/package.json", "{}");
     std::thread::sleep(Duration::from_millis(900));
     s.dir("web/node_modules");
-    let took = eventually("new node_modules is excluded", || s.excluded("web/node_modules"));
+    let took = agent.eventually("new node_modules is excluded", || s.excluded("web/node_modules"));
     assert!(took < Duration::from_secs(5), "took {took:?}");
 
     // 2. Lots of activity inside it (nested matches included) changes nothing else.
@@ -333,17 +343,17 @@ fn watch_excludes_directories_as_they_appear() {
     std::thread::sleep(Duration::from_millis(900));
     assert!(!s.excluded("crate/target"), "no sentinel yet");
     s.file("crate/Cargo.toml", "[package]");
-    eventually("target is excluded once Cargo.toml exists", || s.excluded("crate/target"));
+    agent.eventually("target is excluded once Cargo.toml exists", || s.excluded("crate/target"));
     assert!(!s.excluded("web/node_modules/pkg7/node_modules"), "nothing inside an excluded tree is touched");
 
     // 4. A cache announces itself with CACHEDIR.TAG.
     s.file("py/.mypy_cache/CACHEDIR.TAG", TAG);
-    eventually("tagged cache is excluded", || s.excluded("py/.mypy_cache"));
+    agent.eventually("tagged cache is excluded", || s.excluded("py/.mypy_cache"));
 
     // 5. rm -rf && reinstall: the fresh directory has no attribute until daneel sees it.
     fs::remove_dir_all(s.root.join("web/node_modules")).unwrap();
     s.dir("web/node_modules");
-    eventually("recreated node_modules is excluded again", || s.excluded("web/node_modules"));
+    agent.eventually("recreated node_modules is excluded again", || s.excluded("web/node_modules"));
 
     // 6. undo holds even while the agent is watching.
     s.stdout(&["undo", s.root.join("crate/target").to_str().unwrap()]);
@@ -361,18 +371,18 @@ fn watch_excludes_directories_as_they_appear() {
 fn watch_picks_up_a_project_once_it_becomes_a_repository() {
     // Scaffolding tools install dependencies first and run `git init` last.
     let s = Sandbox::new("");
-    let _agent = Agent::start(&s);
+    let agent = Agent::start(&s);
     s.file("app/package.json", "{}");
     s.dir("app/node_modules/dep");
     std::thread::sleep(Duration::from_millis(900));
     assert!(!s.excluded("app/node_modules"), "not a repository yet");
 
     git(&s.root.join("app"), &["init", "-q"]);
-    eventually("node_modules is excluded after git init", || s.excluded("app/node_modules"));
+    agent.eventually("node_modules is excluded after git init", || s.excluded("app/node_modules"));
 
     // From here on it behaves like any project.
     s.dir("app/.next");
-    eventually(".next is excluded", || s.excluded("app/.next"));
+    agent.eventually(".next is excluded", || s.excluded("app/.next"));
 }
 
 #[test]
@@ -397,5 +407,5 @@ fn watch_reads_folders_macos_asks_about_on_their_own() {
     // Once it has been read, the folder is watched like any other.
     s.file("Documents/blog/package.json", "{}");
     s.dir("Documents/blog/node_modules");
-    eventually("a new project in Documents is handled", || s.excluded("Documents/blog/node_modules"));
+    agent.eventually("a new project in Documents is handled", || s.excluded("Documents/blog/node_modules"));
 }

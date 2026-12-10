@@ -119,6 +119,11 @@ fn plist(program: &Path, config: Option<&Path>, log: &Path) -> String {
 }
 
 fn install(config: Option<&Path>) -> Result<()> {
+    // A bad configuration should fail here, not in an agent launchd keeps restarting.
+    let cfg = crate::config::Config::load(config)?;
+    if cfg.roots.is_empty() {
+        bail!("none of the configured roots exist");
+    }
     let program = env::current_exe().and_then(fs::canonicalize).context("cannot locate the daneel binary")?;
     let config = config.map(fs::canonicalize).transpose().context("cannot resolve the config path")?;
     let (plist_path, log) = (plist_path()?, log_path()?);
@@ -140,9 +145,13 @@ fn install(config: Option<&Path>) -> Result<()> {
             "\nNote: this is a build-directory binary. The agent breaks if it moves; install daneel somewhere permanent and run `daneel service install` again."
         );
     }
-    println!(
-        "\nmacOS may now ask whether \"daneel\" may access Desktop, Documents and Downloads. Allow the ones where you keep\nprojects. Everything else is watched while those dialogs are open, and `skip` in the config avoids them altogether."
-    );
+    let gates: Vec<String> = cfg.permission_gates().iter().map(|gate| cfg.display(gate)).collect();
+    if !gates.is_empty() {
+        println!(
+            "\nmacOS may now ask whether \"daneel\" may access {}. Allow what holds projects of yours.\nEverything else is watched while those dialogs are open. Roots that leave such folders out (or `skip`) avoid the\ndialogs altogether.",
+            gates.join(", ")
+        );
+    }
     Ok(())
 }
 

@@ -251,6 +251,7 @@ fn cmd_why(engine: &Engine, path: &Path, json: bool) -> Result<ExitCode> {
         (Some(_), Tracking::Tracked) => "contains files tracked by git".to_string(),
         (Some(_), Tracking::Untracked) => "inside a git repository; nothing in here is tracked".to_string(),
         (Some(_), Tracking::Unknown(e)) => format!("inside a git repository, but git could not be asked: {e}"),
+        (Some(_), Tracking::Busy) => "inside a git repository that is in the middle of an operation (its index is locked)".to_string(),
         (Some(_), Tracking::NotARepo) => "not inside a git repository".to_string(),
     };
     let verdict = match engine.verdict(&path, true) {
