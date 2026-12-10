@@ -24,12 +24,17 @@
           doCheck = false;
           meta = {
             description = "Keeps dependency and build directories out of Time Machine backups";
+            homepage = "https://github.com/nakanoasaservice/time-machine-excluder";
             license = pkgs.lib.licenses.mit;
             mainProgram = "time-machine-excluder";
             platforms = pkgs.lib.platforms.darwin;
           };
         };
       });
+
+      # For Home Manager: `imports = [ time-machine-excluder.homeManagerModules.default ];`
+      homeManagerModules.default = import ./nix/home-manager.nix self;
+      homeModules = self.homeManagerModules;
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

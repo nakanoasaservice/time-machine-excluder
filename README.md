@@ -20,6 +20,46 @@ time-machine-excluder service install    # keep doing it automatically from now 
 
 `time-machine-excluder why <dir>` explains any decision, and `time-machine-excluder undo` reverses one.
 
+## Installing
+
+With [Nix](https://nixos.org) and flakes:
+
+```sh
+nix run github:nakanoasaservice/time-machine-excluder -- scan --dry-run   # try it without installing
+nix profile install github:nakanoasaservice/time-machine-excluder
+```
+
+Without Nix, build it with Cargo (see [Building](#building)) and put the binary somewhere permanent.
+
+### Home Manager
+
+The flake comes with a [Home Manager](https://github.com/nix-community/home-manager) module that installs the program, writes its config and runs the background agent:
+
+```nix
+# flake.nix
+inputs.time-machine-excluder = {
+  url = "github:nakanoasaservice/time-machine-excluder";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+```nix
+# in your Home Manager configuration
+{
+  imports = [ inputs.time-machine-excluder.homeManagerModules.default ];
+
+  services.time-machine-excluder = {
+    enable = true;
+    settings = {
+      roots = [ "~/code" ];
+      keep = [ "~/code/legacy" ];
+    };
+  };
+}
+```
+
+`settings` takes the keys described under [Configuration](#configuration) and becomes `~/.config/time-machine-excluder/config.toml`. The program checks the file while the configuration is being built, so a mistake in it stops the build rather than the agent. The agent is the one `time-machine-excluder service install` would set up (same label, same log), so `service status` and `doctor` work as usual; do not run `service install` yourself, and if you did so earlier, the module takes that agent over. When only `settings` change, the running agent takes up the new file by itself.
+
 ## How a directory gets excluded
 
 A directory is a candidate when one of these holds:
