@@ -1,48 +1,83 @@
 name: Release
 
-# Pushing a tag like v0.1.0 builds the program for both kinds of Mac and
-# publishes the archive with a release, which is where the Homebrew formula
-# downloads it from. Started by hand, it builds the same archive and keeps
-# it with the run, without publishing anything.
+# Pushing a tag like v0.2.0 does the whole release: the tests, one binary for
+# both kinds of Mac, the GitHub release, and the Homebrew formula in
+# nakanoasaservice/homebrew-tap, which is installed and tested here before it
+# is pushed. Every step can be repeated: what exists already is used as it is.
+#
+# By hand:
+#   gh workflow run release.yml                  a rehearsal that publishes nothing
+#   gh workflow run release.yml -f tag=v0.2.0    finish or repeat that release
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to release. Empty: rehearse, publish nothing."
+        required: false
+        type: string
 
 permissions:
   contents: write
 
+env:
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  FORMULA: tap/Formula/time-machine-excluder.rb
+  GH_TOKEN: ${{ github.token }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
 jobs:
   release:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      # Without the key (a fork, say) everything runs but the push to the tap.
+      HAVE_TAP_KEY: ${{ secrets.TAP_DEPLOY_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
       - name: Read the version
-        id: version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            echo "::error::the tag is $TAG, but Cargo.toml says $version"
             exit 1
           fi
-      # The checks in ci.yml use the toolchain flake.lock pins. This build
-      # needs the standard library for a second architecture, which rustup
-      # has at hand.
-      - name: Build for Apple Silicon and Intel
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ARCHIVE=time-machine-excluder_${version}_darwin_universal.tar.gz" >> "$GITHUB_ENV"
+      # A published archive is never replaced: people may have installed it,
+      # and the formula names its checksum.
+      - name: Take the archive from the release, if it is there
+        id: published
+        run: |
+          mkdir dist
+          if [ -n "$TAG" ] && gh release download "$TAG" --pattern "$ARCHIVE" --dir dist 2>/dev/null; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      # ci.yml tests with the toolchain flake.lock pins. This build needs the
+      # standard library for a second architecture, which rustup has at hand.
+      - name: Test
+        if: steps.published.outputs.found == 'false'
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
           rustup default stable
-          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          cargo test --locked
+      - name: Build for Apple Silicon and Intel
+        if: steps.published.outputs.found == 'false'
+        run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
       # One binary for both, so that there is one archive to download whatever
       # the Mac. Joining them leaves the Intel half unsigned, hence the
       # signature: ad hoc, as the linker's was.
       - name: Join the two into one binary and pack it
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
+        if: steps.published.outputs.found == 'false'
         run: |
-          mkdir dist stage
+          mkdir stage
           lipo -create -output stage/time-machine-excluder \
             target/aarch64-apple-darwin/release/time-machine-excluder \
             target/x86_64-apple-darwin/release/time-machine-excluder
@@ -50,16 +85,73 @@ jobs:
           lipo -archs stage/time-machine-excluder
           stage/time-machine-excluder --version
           cp LICENSE README.md stage/
-          tar -czf "dist/time-machine-excluder_${VERSION}_darwin_universal.tar.gz" -C stage time-machine-excluder LICENSE README.md
-          shasum -a 256 dist/*
+          tar -czf "dist/$ARCHIVE" -C stage time-machine-excluder LICENSE README.md
       - name: Keep the archive with this run
-        if: github.ref_type != 'tag'
+        if: env.TAG == ''
         uses: actions/upload-artifact@v7
         with:
           name: archive
           path: dist/
+      # GitHub's API answers 500 now and then, so each call is tried a few
+      # times, and a release left without its archive by an earlier attempt
+      # is completed rather than created twice.
       - name: Publish the release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        if: env.TAG != '' && steps.published.outputs.found == 'false'
+        run: |
+          try() { for i in 1 2 3 4 5; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
+          gh release view "$TAG" >/dev/null 2>&1 || try gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+          try gh release upload "$TAG" "dist/$ARCHIVE" --clobber
+      - name: Check out the tap
+        uses: actions/checkout@v7
+        with:
+          repository: nakanoasaservice/homebrew-tap
+          path: tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+      - name: Point the formula at this version
+        run: |
+          sha=$(shasum -a 256 "dist/$ARCHIVE" | cut -d' ' -f1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$ARCHIVE"
+          sed -i '' -E "s|^  url \".*\"|  url \"$url\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|" "$FORMULA"
+          git -C tap diff
+      # Homebrew installs from taps only, so the formula goes into a throwaway
+      # one. A rehearsal has published nothing: its formula reads the archive
+      # from this folder instead.
+      - name: Install and test the formula
+        run: |
+          brew tap-new --no-git local/check
+          copy="$(brew --repository)/Library/Taps/local/homebrew-check/Formula/time-machine-excluder.rb"
+          cp "$FORMULA" "$copy"
+          if [ -z "$TAG" ]; then
+            sed -i '' -E "s|^  url \".*\"|  url \"file://$PWD/dist/$ARCHIVE\"|" "$copy"
+          fi
+          brew install local/check/time-machine-excluder
+          brew test local/check/time-machine-excluder
+          brew audit --strict local/check/time-machine-excluder
+          brew style local/check/time-machine-excluder
+          test "$("$(brew --prefix)/bin/time-machine-excluder" --version)" = "time-machine-excluder $VERSION"
+      - name: Push the formula
+        if: env.TAG != '' && env.HAVE_TAP_KEY == 'true'
+        working-directory: tap
+        run: |
+          try() { for i in 1 2 3 4 5; do "$@" && return 0; sleep $((i * 15)); done; return 1; }
+          if git diff --quiet; then
+            echo "The formula is at $VERSION already."
+            exit 0
+          fi
+          git -c user.name="Nakano as a Service" -c user.email="nakanoasaservice@gmail.com" \
+            commit -qam "time-machine-excluder $VERSION"
+          try git push origin HEAD:main
+
+  # A release that fails has so far always failed on GitHub's side: no macOS
+  # runner came free, or an API answered 500. rerun.yml starts the job again,
+  # three times at most; nothing it does is done twice.
+  retry:
+    needs: release
+    if: failure() && fromJSON(github.run_attempt) < 4
+    runs-on: ubuntu-slim
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run rerun.yml -f run_id="$GITHUB_RUN_ID"

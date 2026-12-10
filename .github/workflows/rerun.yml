@@ -1,0 +1,27 @@
+name: Rerun
+
+# Started by ci.yml and release.yml when a job of theirs has failed for a
+# reason on GitHub's side. Waits for that run to end, then starts its failed
+# jobs again. (A run cannot rerun itself, hence a workflow of its own.)
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The run whose failed jobs to start again
+        required: true
+        type: string
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    runs-on: ubuntu-slim
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ inputs.run_id }}
+        run: |
+          gh run watch "$RUN" >/dev/null 2>&1 || true
+          gh run rerun "$RUN" --failed
