@@ -164,7 +164,7 @@ time-machine-excluder service status          # "The agent is running (pid N)." 
 - The log shown by `service status` should end with a line reading `watching` followed by the folders.
 - `doctor` printing "no backup disk is configured" is a remark, not a problem: the exit status is still 0 and the last line still "No problems found.". The exclusions take effect once Time Machine has a disk.
 - If `service status` reports a state other than `running` right after the start, wait a few seconds and ask again. If it is still not running after a minute, show the user the log and stop.
-- The program's own hints say `time-machine-excluder service install`. Under Homebrew read that as `brew services restart time-machine-excluder`; under Home Manager, as a rebuild.
+- Versions before 0.1.1 say `time-machine-excluder service install` in their hints whatever runs the agent. Under Homebrew read that as `brew services restart time-machine-excluder`; under Home Manager, as a rebuild. Later versions name the right command themselves.
 - If the log has a line beginning `macOS does not let time-machine-excluder read`, the user declined, or has not answered, a permission dialog for the folder it names. You cannot grant that for them. Tell them the choice: allow it under System Settings > Privacy & Security > Files and Folders and have the agent restarted, or leave that folder out (take it out of `roots`, or list it under `skip`).
 
 ## 7. Tell the user

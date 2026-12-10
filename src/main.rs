@@ -386,7 +386,7 @@ fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool) -> Res
     if all {
         warn_roots(cfg);
         if !dry_run && service::is_watching(&cfg.path) {
-            bail!("the background agent is running and would exclude everything again; run `time-machine-excluder service uninstall` first");
+            bail!("the background agent is running and would exclude everything again; {} first", service::Keeper::here().stop());
         }
         let fp = scan::footprint(engine, &cfg.roots);
         let mine: Vec<_> = fp.excluded.iter().filter(|l| l.managed.is_some()).collect();

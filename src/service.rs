@@ -20,6 +20,77 @@ pub enum Action {
     Status,
 }
 
+/// What looks after the agent on this Mac. The agent is the same in all three
+/// cases, down to its label. What differs is the command its user has to run,
+/// and a hint naming the wrong one sends them to a tool they did not set it up
+/// with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keeper {
+    /// `time-machine-excluder service install`.
+    Itself,
+    /// `brew services`: the program was installed with Homebrew.
+    Homebrew,
+    /// The Home Manager module, which writes the config as well.
+    HomeManager,
+}
+
+impl Keeper {
+    pub fn here() -> Keeper {
+        let program = env::current_exe().and_then(fs::canonicalize).unwrap_or_default();
+        let config = home().map(|home| crate::config::Config::default_path(&home)).unwrap_or_default();
+        Keeper::of(&program, &config)
+    }
+
+    /// Home Manager links the config into the nix store; Homebrew keeps the
+    /// program in its Cellar.
+    fn of(program: &Path, config: &Path) -> Keeper {
+        if fs::read_link(config).is_ok_and(|target| target.starts_with("/nix/store")) {
+            Keeper::HomeManager
+        } else if program.components().any(|part| part.as_os_str() == "Cellar") {
+            Keeper::Homebrew
+        } else {
+            Keeper::Itself
+        }
+    }
+
+    /// What sets the agent up, to go in front of "makes exclusion automatic".
+    pub fn start(self) -> &'static str {
+        match self {
+            Keeper::Itself => "`time-machine-excluder service install`",
+            Keeper::Homebrew => "`brew services start time-machine-excluder`",
+            Keeper::HomeManager => "a rebuild of your Home Manager configuration",
+        }
+    }
+
+    /// What to do about an agent that is set up but not loaded: a sentence.
+    pub fn reload(self) -> &'static str {
+        match self {
+            Keeper::Itself => "Run `time-machine-excluder service install` again.",
+            Keeper::Homebrew => "Run `brew services restart time-machine-excluder`.",
+            Keeper::HomeManager => "Rebuild your Home Manager configuration (`darwin-rebuild switch` or `home-manager switch`).",
+        }
+    }
+
+    /// The command that restarts a running agent. (A rebuild leaves an
+    /// agent alone whose definition has not changed, hence launchctl.)
+    pub fn restart(self) -> &'static str {
+        match self {
+            Keeper::Itself => "time-machine-excluder service install",
+            Keeper::Homebrew => "brew services restart time-machine-excluder",
+            Keeper::HomeManager => "launchctl kickstart -k gui/$(id -u)/time-machine-excluder.agent",
+        }
+    }
+
+    /// What stops the agent for good, to go in front of "first".
+    pub fn stop(self) -> &'static str {
+        match self {
+            Keeper::Itself => "run `time-machine-excluder service uninstall`",
+            Keeper::Homebrew => "run `brew services stop time-machine-excluder`",
+            Keeper::HomeManager => "turn `services.time-machine-excluder` off in your Home Manager configuration and rebuild",
+        }
+    }
+}
+
 fn home() -> Result<PathBuf> {
     env::home_dir().context("cannot determine the home directory")
 }
@@ -241,11 +312,11 @@ fn status() -> Result<ExitCode> {
         None => log_path()?,
     };
     if !plist_path.exists() {
-        println!("The agent is not installed. `time-machine-excluder service install` sets it up.");
+        println!("The agent is not installed; {} sets it up.", Keeper::here().start());
         return Ok(ExitCode::FAILURE);
     }
     let Some(info) = loaded() else {
-        println!("The agent is installed ({}) but launchd has not loaded it. Run `time-machine-excluder service install` again.", plist_path.display());
+        println!("The agent is installed ({}) but launchd has not loaded it. {}", plist_path.display(), Keeper::here().reload());
         return Ok(ExitCode::FAILURE);
     };
     let field = |key: &str| info.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
@@ -337,6 +408,39 @@ mod tests {
         // Anything else is left as it is.
         let elsewhere = Path::new("/nix/store/abc-time-machine-excluder-0.1.0/bin/time-machine-excluder");
         assert_eq!(lasting_path(elsewhere), elsewhere);
+    }
+
+    #[test]
+    fn hints_name_the_tool_that_looks_after_the_agent() {
+        let t = tempfile::tempdir().unwrap();
+        let plain = t.path().join("config.toml");
+        fs::write(&plain, "").unwrap();
+        let linked = t.path().join("linked.toml");
+        std::os::unix::fs::symlink("/nix/store/abc-home-manager-files/.config/time-machine-excluder/config.toml", &linked).unwrap();
+        let elsewhere = t.path().join("dotfiles.toml");
+        std::os::unix::fs::symlink(&plain, &elsewhere).unwrap();
+        let (brewed, built, from_nix) = (
+            Path::new("/opt/homebrew/Cellar/time-machine-excluder/0.1.1/bin/time-machine-excluder"),
+            Path::new("/Users/me/.local/bin/time-machine-excluder"),
+            Path::new("/nix/store/abc-time-machine-excluder-0.1.1/bin/time-machine-excluder"),
+        );
+
+        assert_eq!(Keeper::of(built, &plain), Keeper::Itself);
+        assert_eq!(Keeper::of(built, &t.path().join("no-config.toml")), Keeper::Itself);
+        assert_eq!(Keeper::of(brewed, &plain), Keeper::Homebrew);
+        assert_eq!(Keeper::of(Path::new("/usr/local/Cellar/time-machine-excluder/0.1.1/bin/time-machine-excluder"), &plain), Keeper::Homebrew);
+        // The module is what links the config into the store. The program alone coming from nix says nothing:
+        // `nix profile install` followed by `service install` is the program looking after its own agent.
+        assert_eq!(Keeper::of(from_nix, &linked), Keeper::HomeManager);
+        assert_eq!(Keeper::of(from_nix, &plain), Keeper::Itself);
+        assert_eq!(Keeper::of(built, &elsewhere), Keeper::Itself, "a config linked from a dotfiles folder");
+
+        for keeper in [Keeper::Itself, Keeper::Homebrew, Keeper::HomeManager] {
+            let hints = [keeper.start(), keeper.reload(), keeper.restart(), keeper.stop()];
+            let names_its_own_service_command = hints.iter().any(|hint| hint.contains("time-machine-excluder service"));
+            assert_eq!(names_its_own_service_command, keeper == Keeper::Itself, "{keeper:?}: {hints:?}");
+        }
+        assert!(Keeper::Homebrew.restart().starts_with("brew services restart"));
     }
 
     #[test]

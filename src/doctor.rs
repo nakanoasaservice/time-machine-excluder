@@ -122,9 +122,9 @@ pub fn run(config: Option<&Path>) -> ExitCode {
 
     println!("\nBackground agent");
     match (service::plist_path().map(|p| p.exists()).unwrap_or(false), service::is_loaded()) {
-        (false, _) => r.info("not installed; `time-machine-excluder service install` makes exclusion automatic"),
+        (false, _) => r.info(format!("not installed; {} makes exclusion automatic", service::Keeper::here().start())),
         (true, true) => r.ok("installed and loaded (`time-machine-excluder service status` shows its log)"),
-        (true, false) => r.bad("installed but not loaded", "Run `time-machine-excluder service install` again."),
+        (true, false) => r.bad("installed but not loaded", service::Keeper::here().reload()),
     }
     if service::is_loaded() {
         r.info("the agent runs with its own permissions; its log reports folders it cannot read");

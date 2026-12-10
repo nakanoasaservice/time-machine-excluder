@@ -455,8 +455,9 @@ impl Watcher {
         }
         if refused {
             log(format!(
-                "macOS does not let time-machine-excluder read {}, so nothing in there is handled (allow it under System Settings > Privacy & Security > Files and Folders and run `time-machine-excluder service install` again, or add it to `skip`)",
-                cfg.display(&gate)
+                "macOS does not let time-machine-excluder read {}, so nothing in there is handled (allow it under System Settings > Privacy & Security > Files and Folders and restart the agent with `{}`, or add it to `skip`)",
+                cfg.display(&gate),
+                crate::service::Keeper::here().restart()
             ));
         } else {
             self.absorb(report, Some(&format!(" of {}", cfg.display(&gate))));
