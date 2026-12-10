@@ -79,7 +79,7 @@ fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .expect("tests need git on PATH");
@@ -179,6 +179,39 @@ fn git_tracked_directories_stay_in_the_backup() {
     assert_eq!(kept.len(), 1);
     let why = s.stdout(&["why", s.root.join("svc/vendor").to_str().unwrap()]);
     assert!(why.contains("contains files tracked by git"), "{why}");
+}
+
+#[test]
+fn a_directory_that_becomes_tracked_goes_back_into_the_backup() {
+    let s = Sandbox::new("");
+    s.file("svc/go.mod", "module svc\n");
+    s.file("svc/vendor/dep/dep.go", "package dep\n");
+    let (svc, vendor) = (s.root.join("svc"), s.root.join("svc/vendor"));
+    let vendor = vendor.to_str().unwrap();
+    git(&svc, &["init", "-q"]);
+    s.stdout(&["scan"]);
+    assert!(s.excluded("svc/vendor"), "nothing in it is tracked, so it is excluded");
+
+    // The project starts committing its dependencies.
+    git(&svc, &["add", "vendor"]);
+    let dry = s.json(&["scan", "--dry-run", "--json"]);
+    assert_eq!(actions(&dry, "would_include").len(), 1);
+    assert!(s.excluded("svc/vendor"), "a dry run changes nothing");
+    let why = s.stdout(&["why", vendor]);
+    assert!(why.contains("will be put back into the backup"), "{why}");
+
+    let text = s.stdout(&["scan"]);
+    assert!(text.contains("included") && text.contains("1 put back into the backup"), "{text}");
+    assert!(!s.excluded("svc/vendor"));
+    assert_eq!(s.json(&["list", "--mine", "--json"]).as_array().unwrap().len(), 0, "no provenance mark is left behind");
+    let again = s.json(&["scan", "--json"]);
+    assert_eq!((actions(&again, "kept").len(), actions(&again, "included").len()), (1, 0));
+
+    // Excluding it by hand is a decision, not a guess: that one stands.
+    s.stdout(&["exclude", vendor]);
+    let report = s.json(&["scan", "--json"]);
+    assert_eq!(actions(&report, "already_excluded").len(), 1);
+    assert!(s.excluded("svc/vendor"));
 }
 
 #[test]
@@ -408,4 +441,40 @@ fn watch_reads_folders_macos_asks_about_on_their_own() {
     s.file("Documents/blog/package.json", "{}");
     s.dir("Documents/blog/node_modules");
     agent.eventually("a new project in Documents is handled", || s.excluded("Documents/blog/node_modules"));
+}
+
+#[test]
+fn watch_puts_a_directory_back_once_git_tracks_it() {
+    let s = Sandbox::new("");
+    s.file("svc/go.mod", "module svc\n");
+    s.file("svc/vendor/dep/dep.go", "package dep\n");
+    let svc = s.root.join("svc");
+    git(&svc, &["init", "-q"]);
+    git(&svc, &["add", "go.mod"]);
+    git(&svc, &["commit", "-q", "-m", "start"]);
+    let agent = Agent::start(&s);
+    assert!(s.excluded("svc/vendor"), "nothing in it is tracked, so the initial scan excludes it");
+
+    // Unrelated changes to the index leave it alone.
+    s.file("svc/main.go", "package main\n");
+    git(&svc, &["add", "main.go"]);
+    // The project starts committing its dependencies.
+    git(&svc, &["add", "vendor"]);
+    agent.eventually("vendor is back in the backup once it is tracked", || !s.excluded("svc/vendor"));
+    let line = agent.wait_for_log("included");
+    assert!(line.contains("svc/vendor") && line.contains("tracked by git"), "{line}");
+
+    // The same in a linked worktree, whose index lives in the main repository.
+    let linked = s.root.join("svc-fix");
+    git(&svc, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    s.file("svc-fix/vendor/dep/dep.go", "package dep\n");
+    agent.eventually("vendor in the new worktree is excluded", || s.excluded("svc-fix/vendor"));
+    git(&linked, &["add", "vendor"]);
+    agent.eventually("vendor in the worktree is back in the backup too", || !s.excluded("svc-fix/vendor"));
+    assert!(!s.excluded("svc/vendor"));
+
+    // And the other way round: once nothing in it is tracked any more, it is excluded again.
+    git(&svc, &["rm", "-r", "-q", "--cached", "vendor"]);
+    agent.eventually("vendor is excluded again once it is untracked", || s.excluded("svc/vendor"));
+    assert!(!s.excluded("svc-fix/vendor"), "the worktree's index did not change");
 }

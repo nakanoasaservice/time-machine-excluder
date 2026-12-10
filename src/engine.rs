@@ -1,6 +1,9 @@
 //! The one decision procedure. `scan`, `watch`, `why` and `exclude` all go
 //! through [`Engine::verdict`], so they can never disagree about a directory.
+//! (`scan` and `watch` take it in two steps, [`Engine::verdict_unreviewed`] and
+//! [`Engine::overruled`], to ask git about many directories at once.)
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -32,6 +35,14 @@ impl Reason {
             Reason::CachePath => "cache-path".into(),
             Reason::Manual => "manual".into(),
         }
+    }
+
+    /// Does a stored [`label`](Self::label) stand for a conclusion daneel
+    /// drew itself (a rule, a cache tag) rather than something the user named
+    /// (`daneel exclude`, `[caches]`)? Labels this version does not know count
+    /// as the user's.
+    pub fn was_inferred(label: &str) -> bool {
+        label.starts_with("rule:") || label.starts_with("marker:")
     }
 
     pub fn describe(&self) -> String {
@@ -89,6 +100,11 @@ pub enum Verdict {
     },
     Exclude {
         reason: Reason,
+    },
+    /// daneel excluded it, and would not today: it has come to hold files git
+    /// tracks. The exclusion is lifted. `was` is the provenance recorded then.
+    Lift {
+        was: String,
     },
 }
 
@@ -174,6 +190,66 @@ impl Engine {
     /// `deep` also looks at ancestors (already-excluded parents, keep patterns on
     /// parents). A top-down walk prunes at those parents and can pass `false`.
     pub fn verdict(&self, dir: &Path, deep: bool) -> Verdict {
+        match self.verdict_unreviewed(dir, deep) {
+            Verdict::AlreadyExcluded { managed: Some(was), .. } if self.reviewable(dir, &was) && self.git.tracking(dir) == Tracking::Tracked => {
+                Verdict::Lift { was }
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// Is the exclusion on `dir`, recorded by daneel as `managed`, one that git
+    /// can overrule? Only what daneel inferred is: a directory the user named,
+    /// on the command line or under `[caches]`, stays excluded whatever it holds.
+    pub fn reviewable(&self, dir: &Path, managed: &str) -> bool {
+        self.cfg.keep_tracked && Reason::was_inferred(managed) && !self.cfg.is_cache_path(dir)
+    }
+
+    /// Ask git whether each of `dirs` holds tracked files, once per repository
+    /// instead of once per directory. Directories git has no answer for (they
+    /// are in no repository, or see [`Git::tracked_among`]) are left out.
+    fn ask_git(&self, dirs: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+        let mut by_repo: BTreeMap<&Path, Vec<PathBuf>> = BTreeMap::new();
+        for dir in dirs {
+            if let Some(work_tree) = Git::work_tree_of(dir) {
+                by_repo.entry(work_tree).or_default().push(dir.clone());
+            }
+        }
+        let mut answers = Vec::new();
+        for (work_tree, dirs) in by_repo {
+            if let Some(tracked) = self.git.tracked_among(work_tree, &dirs) {
+                answers.extend(dirs.into_iter().map(|dir| {
+                    let is_tracked = tracked.contains(&dir);
+                    (dir, is_tracked)
+                }));
+            }
+        }
+        answers
+    }
+
+    /// Of `dirs`, excluded directories that are [`reviewable`](Self::reviewable),
+    /// the ones that hold tracked files today: the question
+    /// [`verdict`](Self::verdict) asks about one directory, for many at once.
+    pub fn overruled(&self, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        self.ask_git(dirs).into_iter().filter_map(|(dir, tracked)| tracked.then_some(dir)).collect()
+    }
+
+    /// The other way round. Of `dirs`, directories that were kept because git
+    /// tracked files in them, the ones it tracks nothing in any more.
+    pub fn released(&self, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        self.ask_git(dirs).into_iter().filter_map(|(dir, tracked)| (!tracked).then_some(dir)).collect()
+    }
+
+    /// Lift the exclusion on `dir`, one of the [`overruled`](Self::overruled).
+    pub fn lift(&self, dir: &Path, dry_run: bool) -> Record {
+        let was = exclusion::managed_by(dir).unwrap_or_default();
+        self.apply(dir, Verdict::Lift { was }, dry_run)
+    }
+
+    /// [`verdict`](Self::verdict), minus the question whether git has overruled
+    /// an existing exclusion. A scan meets every excluded directory there is
+    /// and asks about them together afterwards (see [`overruled`](Self::overruled)).
+    pub fn verdict_unreviewed(&self, dir: &Path, deep: bool) -> Verdict {
         if deep && let Some(ancestor) = exclusion::excluded_ancestor(dir) {
             return Verdict::Covered(ancestor.to_path_buf());
         }
@@ -242,6 +318,16 @@ impl Engine {
                 match exclusion::exclude(dir, &reason.label()) {
                     Ok(()) => rec(Action::Excluded, Some(reason.label()), Some(reason.describe())),
                     Err(e) => rec(Action::Failed, Some(reason.label()), Some(e.to_string())),
+                }
+            }
+            Verdict::Lift { was } => {
+                let detail = "contains files tracked by git now".to_string();
+                if dry_run {
+                    return rec(Action::WouldInclude, Some(was), Some(detail));
+                }
+                match exclusion::include(dir) {
+                    Ok(()) => rec(Action::Included, Some(was), Some(detail)),
+                    Err(e) => rec(Action::Failed, Some(was), Some(e.to_string())),
                 }
             }
         }
@@ -339,6 +425,57 @@ mod tests {
         fs::create_dir_all(home.join("x/.ruff_cache")).unwrap();
         fs::write(home.join("x/.ruff_cache/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
         assert_eq!(e.verdict(&home.join("x/.ruff_cache"), true), Verdict::Exclude { reason: Reason::CacheDirTag });
+    }
+
+    /// Mark `dir` the way an earlier run of daneel would have, without going
+    /// through the API (see the `exclusion` module on why tests avoid that).
+    fn excluded_earlier(dir: &Path, label: &str) {
+        xattr::set(dir, exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
+        xattr::set(dir, exclusion::MANAGED_XATTR, label.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn an_exclusion_is_lifted_once_git_tracks_what_is_inside() {
+        let t = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(t.path()).unwrap();
+        let repo = home.join("svc");
+        for dir in ["vendor", "dist", "build", "tmp"] {
+            fs::create_dir_all(repo.join(dir)).unwrap();
+            fs::write(repo.join(dir).join("file"), "").unwrap();
+        }
+        fs::write(repo.join("go.mod"), "module svc").unwrap();
+        crate::git::run(&repo, &["init", "-q"]);
+        let e = engine(&home, "[caches]\npaths = [\"~/svc/tmp\"]");
+        let (vendor, dist, build, tmp) = (repo.join("vendor"), repo.join("dist"), repo.join("build"), repo.join("tmp"));
+        let label = Reason::Rule(e.cfg.rules.match_dir(&vendor).unwrap()).label();
+        excluded_earlier(&vendor, &label);
+        excluded_earlier(&dist, "manual");
+        excluded_earlier(&tmp, "cache-path");
+        xattr::set(&build, exclusion::TM_XATTR, b"com.apple.backupd").unwrap(); // someone else's
+
+        // Nothing is tracked: everything stays as it is.
+        assert!(matches!(e.verdict(&vendor, true), Verdict::AlreadyExcluded { .. }));
+        assert_eq!(e.overruled(std::slice::from_ref(&vendor)), Vec::<PathBuf>::new());
+        assert_eq!(e.released(std::slice::from_ref(&vendor)), std::slice::from_ref(&vendor));
+
+        crate::git::run(&repo, &["add", "vendor", "dist", "build", "tmp"]);
+        assert_eq!(e.verdict(&vendor, true), Verdict::Lift { was: label.clone() });
+        assert_eq!(e.verdict_unreviewed(&vendor, true), Verdict::AlreadyExcluded { managed: Some(label.clone()), reason: e.classify(&vendor) });
+        assert_eq!(e.overruled(std::slice::from_ref(&vendor)), std::slice::from_ref(&vendor));
+        assert_eq!(e.released(&[vendor.clone(), home.join("not-a-repo/vendor")]), Vec::<PathBuf>::new());
+        // What the user excluded by name, and what daneel did not exclude, is not daneel's to undo.
+        for (dir, why) in [(&dist, "`daneel exclude`"), (&tmp, "[caches]"), (&build, "set by something else")] {
+            assert!(matches!(e.verdict(dir, true), Verdict::AlreadyExcluded { .. }), "{why}");
+        }
+        // With the gate off, tracked files are no reason to keep anything.
+        assert!(matches!(engine(&home, "keep_tracked = false").verdict(&vendor, true), Verdict::AlreadyExcluded { .. }));
+
+        assert_eq!(e.handle(&vendor, true).action, Action::WouldInclude);
+        assert!(exclusion::is_excluded(&vendor), "dry run must not write");
+        let rec = e.handle(&vendor, false);
+        assert_eq!((rec.action, rec.reason), (Action::Included, Some(label)));
+        assert!(!exclusion::is_excluded(&vendor) && exclusion::managed_by(&vendor).is_none());
+        assert!(matches!(e.verdict(&vendor, true), Verdict::Kept { why: KeepWhy::Tracked, .. }));
     }
 
     #[test]

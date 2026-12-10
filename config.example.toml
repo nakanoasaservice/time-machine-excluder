@@ -20,7 +20,8 @@ keep = []
 # installed tool rather than to a project you can rebuild.
 repos_only = true
 
-# Never exclude a directory that contains files tracked by git.
+# Never exclude a directory that contains files tracked by git, and put one
+# back into the backup when it comes to contain them later.
 keep_tracked = true
 
 # Path to git, if it is not found automatically (see `daneel doctor`).

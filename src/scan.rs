@@ -24,6 +24,8 @@ pub struct ScanReport {
     pub unreadable: Vec<PathBuf>,
     /// Matches kept only because git had no answer (see `KeepWhy::is_undecided`).
     pub undecided: Vec<PathBuf>,
+    /// Matches kept because they hold files git tracks.
+    pub tracked: Vec<PathBuf>,
     pub elapsed: Duration,
 }
 
@@ -70,7 +72,8 @@ fn settles(action: Action) -> bool {
     matches!(action, Action::Excluded | Action::WouldExclude | Action::AlreadyExcluded)
 }
 
-/// Walk `roots`, excluding every directory the engine says should be excluded.
+/// Walk `roots`, excluding every directory the engine says should be excluded
+/// and lifting the exclusions git has overruled since they were made.
 /// `with_caches` also handles the fixed `[caches]` paths from the config.
 pub fn scan(engine: &Engine, roots: &[PathBuf], with_caches: bool, dry_run: bool) -> ScanReport {
     scan_deferring(engine, roots, &[], with_caches, dry_run)
@@ -80,11 +83,36 @@ pub fn scan(engine: &Engine, roots: &[PathBuf], with_caches: bool, dry_run: bool
 /// caller scans those separately (see the watcher's permission gates).
 pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool, dry_run: bool) -> ScanReport {
     let started = Instant::now();
+    let (mut report, mut reopened) = pass(engine, roots, defer, with_caches, dry_run);
+    // A directory that has just gone back into the backup is walked like any
+    // other kept one: it may hold dependency directories of its own.
+    while !reopened.is_empty() {
+        let (inner, deeper) = pass(engine, &reopened, defer, false, dry_run);
+        report.dirs += inner.dirs.saturating_sub(reopened.len());
+        report.records.extend(inner.records.into_iter().filter(|rec| !reopened.contains(&rec.path)));
+        report.covered.extend(inner.covered);
+        report.unreadable.extend(inner.unreadable);
+        report.undecided.extend(inner.undecided);
+        report.tracked.extend(inner.tracked);
+        reopened = deeper;
+    }
+    report.records.sort_by(|a, b| a.path.cmp(&b.path));
+    report.unreadable.sort();
+    report.elapsed = started.elapsed();
+    report
+}
+
+/// One walk over `roots`. Also returns the directories whose exclusion it
+/// lifted, which nothing has looked inside yet.
+fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool, dry_run: bool) -> (ScanReport, Vec<PathBuf>) {
+    let started = Instant::now();
     let cfg = &engine.cfg;
     let records = Mutex::new(Vec::new());
     let covered = Mutex::new(Vec::new());
     let unreadable = Mutex::new(Vec::new());
     let undecided = Mutex::new(Vec::new());
+    let tracked = Mutex::new(Vec::new());
+    let reviewable = Mutex::new(Vec::new());
     let dirs = AtomicUsize::new(0);
 
     let note = |rec: Record| {
@@ -116,7 +144,7 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
     let closed = cfg.skip.iter().chain(defer).cloned().collect();
     if let Some(walker) = walker(&walk_roots, closed, engine.walk_threads) {
         walker.run(|| {
-            let (note, covered, unreadable, undecided, dirs) = (&note, &covered, &unreadable, &undecided, &dirs);
+            let (note, covered, unreadable, undecided, tracked, reviewable, dirs) = (&note, &covered, &unreadable, &undecided, &tracked, &reviewable, &dirs);
             Box::new(move |entry| {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -142,7 +170,7 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
                     }
                     return Skip;
                 }
-                let verdict = engine.verdict(path, false);
+                let verdict = engine.verdict_unreviewed(path, false);
                 let next = match &verdict {
                     Verdict::NoMatch => return Continue,
                     // Someone else excluded a directory daneel has no opinion on: prune quietly.
@@ -150,10 +178,19 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
                         covered.lock().unwrap().push(path.to_path_buf());
                         return Skip;
                     }
+                    // Excluded on daneel's own judgement: git is asked about
+                    // all of these together once the walk is over.
+                    Verdict::AlreadyExcluded { managed: Some(was), .. } if engine.reviewable(path, was) => {
+                        reviewable.lock().unwrap().push(path.to_path_buf());
+                        Skip
+                    }
                     // A committed vendor/ can still contain real dependency directories.
                     // (Everything else that is kept, including matches outside
                     // repositories, is pruned: nothing below it would be touched.)
-                    Verdict::Kept { why: KeepWhy::Tracked, .. } => Continue,
+                    Verdict::Kept { why: KeepWhy::Tracked, .. } => {
+                        tracked.lock().unwrap().push(path.to_path_buf());
+                        Continue
+                    }
                     Verdict::Kept { why, .. } if why.is_undecided() => {
                         undecided.lock().unwrap().push(path.to_path_buf());
                         Continue
@@ -167,17 +204,28 @@ pub fn scan_deferring(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], wit
     }
 
     let mut records = records.into_inner().unwrap();
-    records.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut unreadable = unreadable.into_inner().unwrap();
-    unreadable.sort();
-    ScanReport {
-        records,
-        covered: covered.into_inner().unwrap(),
-        dirs: dirs.load(Relaxed),
-        unreadable,
-        undecided: undecided.into_inner().unwrap(),
-        elapsed: started.elapsed(),
+    let mut covered = covered.into_inner().unwrap();
+    let mut reopened = Vec::new();
+    for dir in engine.overruled(&reviewable.into_inner().unwrap()) {
+        let lifted = engine.lift(&dir, dry_run);
+        if lifted.action == Action::Included {
+            covered.retain(|path| path != &dir);
+            reopened.push(dir.clone());
+        }
+        // In place of the "already excluded" the walk recorded.
+        records.retain(|rec: &Record| rec.path != dir);
+        records.push(lifted);
     }
+    let report = ScanReport {
+        records,
+        covered,
+        dirs: dirs.load(Relaxed),
+        unreadable: unreadable.into_inner().unwrap(),
+        undecided: undecided.into_inner().unwrap(),
+        tracked: tracked.into_inner().unwrap(),
+        elapsed: started.elapsed(),
+    };
+    (report, reopened)
 }
 
 #[derive(Debug, Serialize)]
@@ -383,6 +431,58 @@ mod tests {
         assert!(exclusion::is_excluded(&home.join("a/node_modules")) && exclusion::is_excluded(&home.join("f/node_modules")));
         assert_eq!(third.count(Action::Excluded) + third.count(Action::AlreadyExcluded), 5);
         assert!(third.records.iter().any(|r| r.action == Action::Excluded && r.path == home.join("f/node_modules")));
+    }
+
+    #[test]
+    fn exclusions_git_has_overruled_are_lifted_and_looked_into() {
+        let t = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(t.path()).unwrap();
+        let repo = home.join("svc");
+        // A vendored tree with a dependency directory of its own inside, a
+        // second match that stays untracked, and one excluded by hand.
+        for dir in ["vendor/tool/node_modules/dep", "node_modules/dep", "dist"] {
+            fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        for file in ["go.mod", "package.json", "vendor/tool/package.json", "vendor/tool/main.go", "dist/app.js"] {
+            fs::write(repo.join(file), "").unwrap();
+        }
+        crate::git::run(&repo, &["init", "-q"]);
+        let e = Engine::new(Config::from_toml("", &home, home.join("config.toml"), true).unwrap());
+        // As an earlier scan left things, back when nothing was tracked.
+        for (dir, label) in [("vendor", "rule:go/vendor"), ("node_modules", "rule:javascript/node_modules"), ("dist", "manual")] {
+            xattr::set(repo.join(dir), exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
+            xattr::set(repo.join(dir), exclusion::MANAGED_XATTR, label.as_bytes()).unwrap();
+        }
+        let actions = |report: &ScanReport| -> Vec<(String, Action)> {
+            report.records.iter().map(|r| (r.path.strip_prefix(&repo).unwrap().to_string_lossy().into_owned(), r.action)).collect()
+        };
+        let settled = [("dist".to_string(), Action::AlreadyExcluded), ("node_modules".to_string(), Action::AlreadyExcluded)];
+
+        let before = scan(&e, &e.cfg.roots, true, false);
+        assert_eq!(actions(&before), [&settled[..], &[("vendor".to_string(), Action::AlreadyExcluded)]].concat());
+
+        crate::git::run(&repo, &["add", "go.mod", "vendor/tool/main.go", "vendor/tool/package.json", "dist"]);
+        let dry = scan(&e, &e.cfg.roots, true, true);
+        assert_eq!(actions(&dry), [&settled[..], &[("vendor".to_string(), Action::WouldInclude)]].concat());
+        assert!(exclusion::is_excluded(&repo.join("vendor")) && dry.covered.contains(&repo.join("vendor")));
+
+        let report = scan(&e, &e.cfg.roots, true, false);
+        assert_eq!(
+            actions(&report),
+            [&settled[..], &[("vendor".to_string(), Action::Included), ("vendor/tool/node_modules".to_string(), Action::Excluded)]].concat()
+        );
+        assert!(!exclusion::is_excluded(&repo.join("vendor")) && exclusion::managed_by(&repo.join("vendor")).is_none());
+        assert!(exclusion::is_excluded(&repo.join("vendor/tool/node_modules")), "what is inside is handled in the same scan");
+        assert!(exclusion::is_excluded(&repo.join("dist")), "an exclusion made by hand stands, tracked files or not");
+        assert!(!report.covered.contains(&repo.join("vendor")) && report.covered.contains(&repo.join("vendor/tool/node_modules")));
+        assert_eq!(report.tracked, [repo.join("vendor")]);
+        assert_eq!(report.dirs, dry.dirs + 2, "vendor/tool and its node_modules are new to the walk, and nothing is counted twice");
+
+        let after = scan(&e, &e.cfg.roots, true, false);
+        assert_eq!(
+            actions(&after),
+            [&settled[..], &[("vendor".to_string(), Action::Kept), ("vendor/tool/node_modules".to_string(), Action::AlreadyExcluded)]].concat()
+        );
     }
 
     #[test]

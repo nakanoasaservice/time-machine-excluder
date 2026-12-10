@@ -6,7 +6,7 @@ It is a successor in spirit to [asimov](https://github.com/AsimovMac/asimov), bu
 
 - **Event-driven.** A background agent listens to FSEvents and excludes a directory moments after it is created, instead of once a day. Time Machine backs up hourly, so a daily scan lets every new `node_modules` into at least one backup.
 - **Stateless.** An exclusion is an extended attribute on the directory itself. daneel keeps no cache or database: every run reads the truth from the filesystem, and a full pass over a home directory takes a fraction of a second.
-- **Git-aware.** A file name is only a guess. daneel acts inside git repositories, and never excludes a directory that contains files git is tracking (a committed `vendor/` or `dist/` stays in your backup).
+- **Git-aware.** A file name is only a guess. daneel acts inside git repositories, and never excludes a directory that contains files git is tracking (a committed `vendor/` or `dist/` stays in your backup). If you start tracking files in a directory it excluded earlier, it puts that directory back.
 
 Status: early. The core is tested, but it has not yet been run against a real Time Machine destination by its author. See [Limitations](#limitations).
 
@@ -37,6 +37,8 @@ A candidate is then **kept in the backup** when any of these holds:
 - it contains files tracked by git (`keep_tracked`, on by default), or git cannot be asked. While git is in the middle of an operation (a clone, a checkout) its index says nothing reliable about directories that have just appeared, so the agent waits and looks again.
 
 Otherwise daneel sets the exclusion through the documented `NSURLIsExcludedFromBackupKey` resource property, the same call Cargo makes for `target/`. That needs no root, follows the directory when it is moved, and disappears when the directory is deleted.
+
+**Git has the last word, later too.** When a directory daneel excluded comes to hold tracked files (a project starts committing its `vendor/`, a `git add .` sweeps up `node_modules`), the exclusion is lifted: by the agent a couple of seconds after git rewrites its index, and by every `daneel scan`. When the files are untracked again, so is the reverse. This only ever touches exclusions daneel made on its own judgement. One you made with `daneel exclude`, a path under `[caches]`, or an exclusion set by another tool stays whatever the directory holds.
 
 Why rules only apply inside repositories: outside of one, a `node_modules` next to a `package.json` is usually part of an installed tool (an editor extension, a bundled runtime), not a project you can rebuild with one command. A cache that tags itself with `CACHEDIR.TAG` has said so explicitly, so that counts everywhere.
 
@@ -95,9 +97,12 @@ Five folders in your home directory are never entered: `~/Library` and `~/.Trash
 
 1. starts listening for events, then runs one full scan;
 2. reacts when a rule-named directory, a sentinel file, a `CACHEDIR.TAG` or a `.git` appears;
-3. rescans when FSEvents reports dropped events, and everything once a day as a safety net.
+3. asks git again about a repository's directories when its index changes (see [above](#how-a-directory-gets-excluded));
+4. rescans when FSEvents reports dropped events, and everything once a day as a safety net.
 
 **What it costs.** Measured under launchd on a 10-core Apple Silicon Mac watching a whole home directory (16,000 directories outside `~/Library`): no CPU at all while nothing changes, about 10 MB of memory, and 0.03 s of CPU for an `npm install` of 11,000 files. Creating or deleting some 20,000 files at once overflows FSEvents' buffers; the agent waits for the burst to end and rescans once, which takes 2 to 3 s of low-priority CPU for a whole home directory and well under a second when `roots` names only your project folders.
+
+Asking git is the one thing that starts another process: about 30 ms of low-priority CPU per question. The agent asks once per repository when it starts and in its daily scan, and again when a repository's index has changed, at most every two seconds and only if that repository holds something the answer could change. Answers are remembered for as long as the index stays the same file, so rescans ask nothing.
 
 **Permission dialogs.** The first time the agent runs, macOS asks whether "daneel" may access Desktop, Documents and Downloads, one dialog each. Allow the ones where you keep projects. The agent reads those three folders apart from everything else, so the rest of your home directory is scanned and watched while the dialogs are still open, and a folder you decline is simply left alone (the log says so). Add them to `skip` if you would rather not be asked.
 

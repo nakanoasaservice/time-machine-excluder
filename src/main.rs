@@ -197,8 +197,13 @@ fn cmd_scan(engine: &Engine, paths: &[PathBuf], dry_run: bool, verbose: bool, js
             }
         }
         let changed = report.count(if dry_run { Action::WouldExclude } else { Action::Excluded });
+        // Only worth a mention when it happened.
+        let lifted = match report.count(if dry_run { Action::WouldInclude } else { Action::Included }) {
+            0 => String::new(),
+            n => format!("{n} {}, ", if dry_run { "would be put back into the backup" } else { "put back into the backup" }),
+        };
         println!(
-            "{}{changed} {}, {} already excluded, {} kept, {failed} failed ({} directories in {:.2}s)",
+            "{}{changed} {}, {lifted}{} already excluded, {} kept, {failed} failed ({} directories in {:.2}s)",
             if report.records.iter().any(|r| verbose || !quiet(r.action)) { "\n" } else { "" },
             if dry_run { "would be excluded" } else { "excluded" },
             report.count(Action::AlreadyExcluded),
@@ -260,6 +265,9 @@ fn cmd_why(engine: &Engine, path: &Path, json: bool) -> Result<ExitCode> {
         Verdict::AlreadyExcluded { .. } => "nothing to do: already excluded".to_string(),
         Verdict::Kept { why, .. } => format!("kept in the backup: {}", why.describe()),
         Verdict::Exclude { .. } => "will be excluded by the next `daneel scan` (or right away by `daneel watch`)".to_string(),
+        Verdict::Lift { .. } => {
+            "will be put back into the backup by the next `daneel scan` (or within seconds by `daneel watch`): it holds files tracked by git now".to_string()
+        }
     };
     let why = Why {
         path: path.clone(),

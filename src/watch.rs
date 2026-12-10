@@ -4,7 +4,12 @@
 //! FSEvents delivers file-level events for everything under the roots. Almost
 //! all of them are irrelevant (an `npm install` produces ~100k), so events are
 //! triaged by name alone, with no system calls, and only the handful that could
-//! change a verdict reach [`Engine::handle`].
+//! change a verdict get any further.
+//!
+//! Most of those are directories appearing. The other kind is a repository's
+//! index being replaced: what git tracks may have changed. A directory daneel
+//! excluded earlier may hold tracked files now (see [`Verdict::Lift`]), and one
+//! it kept for its tracked files may hold none any more.
 //!
 //! Run by launchd, the first read of Desktop, Documents or Downloads makes macOS
 //! ask the user for permission, and the read blocks until the dialog is
@@ -32,8 +37,9 @@ use objc2_core_services::{
     kFSEventStreamEventFlagUserDropped,
 };
 
-use crate::engine::{Action, Engine, Verdict};
+use crate::engine::{Action, Engine, KeepWhy, Record, Verdict};
 use crate::exclusion;
+use crate::git::Git;
 use crate::rules::CACHEDIR_TAG;
 use crate::scan::{self, ScanReport};
 
@@ -56,6 +62,12 @@ const RESCAN_QUIET: Duration = Duration::from_secs(2);
 /// ... or this long after the first one, if they keep coming.
 const RESCAN_MAX_WAIT: Duration = Duration::from_secs(30);
 
+/// When to act on a burst that began at `first` and was last heard from at `now`.
+/// (Git has bursts too: a rebase replaces the index once per commit.)
+fn after_burst(first: Instant, now: Instant) -> Instant {
+    (now + RESCAN_QUIET).min(first + RESCAN_MAX_WAIT)
+}
+
 const LOST: u32 = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped;
 const NOISE: u32 = kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount | kFSEventStreamEventFlagHistoryDone;
 const APPEARED: u32 = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed;
@@ -70,6 +82,8 @@ enum Msg {
     Rescan(PathBuf, u32),
     /// A `.git` appeared here: with `repos_only`, matches below it now count.
     NewRepo(PathBuf),
+    /// Git replaced the index in this git directory: what it tracks may have changed.
+    Index(PathBuf),
 }
 
 /// What the main loop receives.
@@ -128,7 +142,7 @@ impl Dropped {
         self.reports += 1;
         self.flags |= flags;
         let first = *self.first.get_or_insert(now);
-        self.due = Some((now + RESCAN_QUIET).min(first + RESCAN_MAX_WAIT));
+        self.due = Some(after_burst(first, now));
     }
 
     /// Where the events were lost, as far as FSEvents says. Neither is
@@ -141,6 +155,20 @@ impl Dropped {
             (false, false) => "FSEvents merged them",
         }
     }
+}
+
+/// A repository whose index changed, waiting for git to be asked again about
+/// what daneel excluded in it, or kept for the tracked files in it.
+struct Review {
+    first: Instant,
+    due: Instant,
+}
+
+/// Is `dir` where a work tree's index lives, going by its name? `.git` itself,
+/// or `worktrees/<name>` inside one for a linked worktree.
+fn looks_like_git_dir(dir: &Path) -> bool {
+    let named = |dir: Option<&Path>, name: &str| dir.and_then(Path::file_name) == Some(OsStr::new(name));
+    named(Some(dir), ".git") || named(dir.parent(), "worktrees")
 }
 
 /// Decide from the path and flags alone whether an event can matter.
@@ -164,6 +192,9 @@ fn triage(engine: &Engine, path: &Path, flags: u32) -> Option<Msg> {
         let parent = path.parent()?;
         if name == CACHEDIR_TAG {
             Some(Msg::Dir(parent.to_path_buf()))
+        } else if name == "index" && looks_like_git_dir(parent) {
+            // Git writes the new index beside the old one and renames it into place.
+            Some(Msg::Index(parent.to_path_buf()))
         } else if engine.cfg.rules.is_sentinel(name) {
             Some(Msg::Sentinel { parent: parent.to_path_buf(), name: name.to_string() })
         } else {
@@ -253,15 +284,21 @@ struct Watcher {
     /// Excluded directories known to this process. Events from inside them are
     /// dropped without touching the disk. Only ever consulted for *ancestors* of
     /// an event path; the path itself is always checked for real, so a stale
-    /// entry heals as soon as its directory is recreated.
+    /// entry heals as soon as its directory is recreated. It also says which
+    /// repositories hold anything worth a review when their index changes.
     covered: HashSet<PathBuf>,
     /// Matching directories left alone because they are outside any repository.
     /// Events from inside them are dropped the same way.
     outside: HashSet<PathBuf>,
+    /// Matching directories kept because they hold tracked files: the other
+    /// half of what a changed index can affect.
+    tracked: HashSet<PathBuf>,
     reported_kept: HashSet<PathBuf>,
     gates: HashMap<PathBuf, Gate>,
     dropped: Dropped,
     retries: Vec<Retry>,
+    /// By work tree.
+    reviews: HashMap<PathBuf, Review>,
 }
 
 impl Watcher {
@@ -273,10 +310,12 @@ impl Watcher {
             tx,
             covered: HashSet::new(),
             outside: HashSet::new(),
+            tracked: HashSet::new(),
             reported_kept: HashSet::new(),
             gates,
             dropped: Dropped::default(),
             retries: Vec::new(),
+            reviews: HashMap::new(),
         }
     }
 
@@ -384,6 +423,7 @@ impl Watcher {
                 Action::Excluded | Action::WouldExclude => {
                     log(format!("{} {} [{}]", rec.action.label(), cfg.display(&rec.path), rec.detail.as_deref().unwrap_or("")))
                 }
+                Action::Included | Action::WouldInclude => self.note_lift(rec),
                 Action::Failed => log(format!("FAILED {}: {}", cfg.display(&rec.path), rec.detail.as_deref().unwrap_or(""))),
                 _ => {}
             }
@@ -398,8 +438,12 @@ impl Watcher {
             } else {
                 format!("{} directories", report.dirs)
             };
+            let lifted = match report.count(Action::Included) + report.count(Action::WouldInclude) {
+                0 => String::new(),
+                n => format!("{n} {}, ", if self.dry_run { "would be put back into the backup" } else { "put back into the backup" }),
+            };
             log(format!(
-                "scan{label}: {} {}, {} already excluded, {} kept, {} outside repositories, {} failed ({size})",
+                "scan{label}: {} {}, {lifted}{} already excluded, {} kept, {} outside repositories, {} failed ({size})",
                 report.count(Action::Excluded) + report.count(Action::WouldExclude),
                 if self.dry_run { "would be excluded" } else { "excluded" },
                 report.count(Action::AlreadyExcluded),
@@ -410,8 +454,68 @@ impl Watcher {
         }
         self.outside.extend(report.records.iter().filter(|r| r.action == Action::OutsideRepo).map(|r| r.path.clone()));
         self.covered.extend(report.covered);
+        self.tracked.extend(report.tracked);
         for path in report.undecided {
             self.retry_later(&path, 0);
+        }
+    }
+
+    /// An exclusion was lifted, or would have been: say so and forget the directory.
+    fn note_lift(&mut self, rec: &Record) {
+        let line = format!("{} {} [{}]", rec.action.label(), self.engine.cfg.display(&rec.path), rec.detail.as_deref().unwrap_or(""));
+        if rec.action == Action::Included {
+            self.covered.remove(&rec.path);
+            self.reported_kept.insert(rec.path.clone());
+            log(line);
+        } else if self.reported_kept.insert(rec.path.clone()) {
+            // A dry run changes nothing, so it would say this at every review.
+            log(line);
+        }
+    }
+
+    fn next_review(&self) -> Option<Instant> {
+        self.reviews.values().map(|review| review.due).min()
+    }
+
+    fn run_due_reviews(&mut self, now: Instant) {
+        let due: Vec<PathBuf> = self.reviews.iter().filter(|(_, review)| review.due <= now).map(|(work_tree, _)| work_tree.clone()).collect();
+        for work_tree in due {
+            self.reviews.remove(&work_tree);
+            self.review(&work_tree);
+        }
+    }
+
+    /// Ask git again about the directories inside `work_tree` whose fate hangs
+    /// on what it tracks. If git is still busy nothing happens: it replaces the
+    /// index once more when it is done, and that leads back here.
+    fn review(&mut self, work_tree: &Path) {
+        let engine = self.engine;
+        let within = |dirs: &HashSet<PathBuf>| -> Vec<PathBuf> { dirs.iter().filter(|dir| dir.starts_with(work_tree)).cloned().collect() };
+
+        // Excluded by daneel, and holding tracked files now: back into the backup.
+        let mut excluded = within(&self.covered);
+        excluded.retain(|dir| exclusion::managed_by(dir).is_some_and(|was| engine.reviewable(dir, &was)));
+        for dir in engine.overruled(&excluded) {
+            let rec = engine.lift(&dir, self.dry_run);
+            match rec.action {
+                Action::Included => {
+                    self.note_lift(&rec);
+                    // Kept directories are looked into: there may be dependency directories further down.
+                    self.scan_tree(&[dir], false, false);
+                }
+                Action::WouldInclude => self.note_lift(&rec),
+                _ => log(format!("FAILED {}: {}", engine.cfg.display(&dir), rec.detail.as_deref().unwrap_or(""))),
+            }
+        }
+
+        // Kept for their tracked files, and holding none any more (a `git add .`
+        // taken back, say): judged afresh. Parents first, since excluding one
+        // settles everything below it.
+        let mut released = engine.released(&within(&self.tracked));
+        released.sort();
+        for dir in released {
+            self.tracked.remove(&dir);
+            self.consider(&dir);
         }
     }
 
@@ -450,8 +554,15 @@ impl Watcher {
         if cfg.is_skipped(path) || self.behind_closed_gate(path) || self.inside_settled(path) {
             return;
         }
-        let verdict = self.engine.verdict(path, true);
+        // Unreviewed: whether git has overruled an existing exclusion is asked
+        // when its index changes, not whenever something stirs in the directory.
+        let verdict = self.engine.verdict_unreviewed(path, true);
         let undecided = matches!(&verdict, Verdict::Kept { why, .. } if why.is_undecided());
+        if matches!(&verdict, Verdict::Kept { why: KeepWhy::Tracked, .. }) {
+            self.tracked.insert(path.to_path_buf());
+        } else {
+            self.tracked.remove(path);
+        }
         let rec = self.engine.apply(path, verdict, self.dry_run);
         if rec.action != Action::OutsideRepo {
             self.outside.remove(path);
@@ -518,6 +629,20 @@ impl Watcher {
                 self.outside.retain(|p| !p.starts_with(&path));
                 self.scan_tree(&[path], false, false);
             }
+            Msg::Index(git_dir) => {
+                let Some(work_tree) = Git::work_tree_behind(&git_dir) else { return };
+                if cfg.is_skipped(&work_tree) || self.behind_closed_gate(&work_tree) {
+                    return;
+                }
+                // Most repositories hold nothing a review could change: no timer, no git.
+                if !self.covered.iter().chain(&self.tracked).any(|dir| dir.starts_with(&work_tree)) {
+                    return;
+                }
+                // Not now: a commit or a rebase replaces the index several times.
+                let now = Instant::now();
+                let first = self.reviews.get(&work_tree).map_or(now, |review| review.first);
+                self.reviews.insert(work_tree, Review { first, due: after_burst(first, now) });
+            }
         }
     }
 }
@@ -557,16 +682,20 @@ pub fn run(mut engine: Engine, rescan_hours: u64, dry_run: bool) -> Result<()> {
             // Safety net: rebuild everything from the filesystem.
             watcher.covered.clear();
             watcher.outside.clear();
+            watcher.tracked.clear();
             watcher.reported_kept.clear();
             watcher.dropped = Dropped::default();
             watcher.retries.clear();
+            watcher.reviews.clear();
+            engine.git.forget();
             watcher.scan_tree(&cfg.roots, true, true);
             next_scan = Instant::now() + interval;
         } else if watcher.dropped.due.is_some_and(|at| now >= at) {
             watcher.rescan_dropped();
         }
         watcher.run_due_retries(now);
-        let deadline = [patience, watcher.dropped.due, watcher.next_retry()].into_iter().flatten().fold(next_scan, Instant::min);
+        watcher.run_due_reviews(now);
+        let deadline = [patience, watcher.dropped.due, watcher.next_retry(), watcher.next_review()].into_iter().flatten().fold(next_scan, Instant::min);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Input::Fs(msg)) => watcher.handle(msg),
             Ok(Input::Gate(gate, report)) => watcher.gate_scanned(gate, report),
@@ -608,6 +737,14 @@ mod tests {
         assert_eq!(t("/h/app/.git", DIR | CREATED), Some(Msg::NewRepo("/h/app".into())));
         assert_eq!(t("/h/wt/feature/.git", FILE | CREATED), Some(Msg::NewRepo("/h/wt/feature".into())));
         assert_eq!(t("/h/app/.git", DIR | MODIFIED), None);
+        let renamed = FILE | kFSEventStreamEventFlagItemRenamed;
+        assert_eq!(t("/h/app/.git/index", renamed), Some(Msg::Index("/h/app/.git".into())));
+        assert_eq!(t("/h/app/.git/worktrees/fix/index", renamed), Some(Msg::Index("/h/app/.git/worktrees/fix".into())));
+        assert_eq!(t("/h/bare/worktrees/fix/index", renamed), Some(Msg::Index("/h/bare/worktrees/fix".into())));
+        assert_eq!(t("/h/app/.git/index.lock", FILE | CREATED), None);
+        assert_eq!(t("/h/app/.git/index", FILE | MODIFIED), None);
+        assert_eq!(t("/h/app/.git/index", DIR | CREATED), None);
+        assert_eq!(t("/h/app/search/index", renamed), None, "any other file called index");
 
         assert_eq!(t("/h/app/src", DIR | CREATED), None);
         assert_eq!(t("/h/app/node_modules", DIR | MODIFIED), None);
@@ -725,6 +862,79 @@ mod tests {
             w.run_due_retries(far);
         }
         assert!(w.retries.is_empty() && w.reported_kept.contains(&other.join("node_modules")));
+    }
+
+    #[test]
+    fn a_changed_index_gets_the_exclusions_in_that_repository_reviewed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let (svc, plain) = (home.join("code/svc"), home.join("code/plain"));
+        for dir in ["vendor/tool/node_modules/dep", "node_modules/dep"] {
+            std::fs::create_dir_all(svc.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(&plain).unwrap();
+        for file in ["go.mod", "package.json", "vendor/tool/main.go", "vendor/tool/package.json"] {
+            std::fs::write(svc.join(file), "").unwrap();
+        }
+        crate::git::run(&svc, &["init", "-q"]);
+        crate::git::run(&plain, &["init", "-q"]);
+        let engine: &'static Engine = Box::leak(Box::new(Engine::new(Config::from_toml("", &home, home.join("c.toml"), true).unwrap())));
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Watcher::new(engine, false, tx);
+        let (vendor, nm) = (svc.join("vendor"), svc.join("node_modules"));
+        // As an earlier run left them, when nothing in either was tracked.
+        for (dir, label) in [(&vendor, "rule:go/vendor"), (&nm, "rule:javascript/node_modules")] {
+            xattr::set(dir, exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
+            xattr::set(dir, exclusion::MANAGED_XATTR, label.as_bytes()).unwrap();
+        }
+        w.scan_tree(std::slice::from_ref(&home), false, false);
+        assert!(w.covered.contains(&vendor) && w.covered.contains(&nm));
+
+        // A repository with nothing excluded in it is not worth a timer.
+        w.handle(Msg::Index(plain.join(".git")));
+        w.handle(Msg::Index(home.join("code/gone/.git/worktrees/x")));
+        assert!(w.reviews.is_empty() && w.next_review().is_none());
+
+        // The project starts committing its vendor directory. Nothing happens
+        // at once (more index writes may follow), and nothing while git is busy.
+        crate::git::run(&svc, &["add", "vendor/tool/main.go", "vendor/tool/package.json"]);
+        w.handle(Msg::Index(svc.join(".git")));
+        let first_due = w.next_review().expect("a review is queued");
+        w.handle(Msg::Index(svc.join(".git")));
+        assert!(w.reviews.len() == 1 && w.next_review().unwrap() >= first_due);
+        assert!(exclusion::is_excluded(&vendor));
+        let far = Instant::now() + Duration::from_secs(3600);
+        std::fs::write(svc.join(".git/index.lock"), "").unwrap();
+        w.run_due_reviews(far);
+        assert!(exclusion::is_excluded(&vendor) && w.reviews.is_empty());
+
+        // Git finishes, which replaces the index again.
+        std::fs::remove_file(svc.join(".git/index.lock")).unwrap();
+        w.handle(Msg::Index(svc.join(".git")));
+        w.run_due_reviews(far);
+        assert!(!exclusion::is_excluded(&vendor) && exclusion::managed_by(&vendor).is_none(), "tracked now: back in the backup");
+        assert!(exclusion::is_excluded(&nm), "still untracked: still excluded");
+        assert!(exclusion::is_excluded(&vendor.join("tool/node_modules")), "what the vendor directory holds is looked into");
+        assert!(!w.covered.contains(&vendor) && w.covered.contains(&vendor.join("tool/node_modules")));
+        assert_eq!(w.tracked, HashSet::from([vendor.clone()]));
+
+        // Events in an excluded directory are not what triggers a review.
+        crate::git::run(&svc, &["add", "-f", "node_modules/dep", "package.json"]);
+        std::fs::write(nm.join("dep/index.js"), "").unwrap();
+        crate::git::run(&svc, &["add", "-f", "node_modules/dep/index.js"]);
+        w.handle(Msg::Dir(nm.clone()));
+        assert!(exclusion::is_excluded(&nm));
+        w.handle(Msg::Index(svc.join(".git")));
+        w.run_due_reviews(far);
+        assert!(!exclusion::is_excluded(&nm));
+
+        // And back: a `git add` that swept up too much is undone.
+        crate::git::run(&svc, &["rm", "-r", "-q", "--cached", "node_modules", "vendor"]);
+        assert!(w.tracked.contains(&nm) && w.tracked.contains(&vendor));
+        w.handle(Msg::Index(svc.join(".git")));
+        w.run_due_reviews(far);
+        assert!(exclusion::is_excluded(&nm) && exclusion::is_excluded(&vendor), "nothing in them is tracked any more");
+        assert!(w.tracked.is_empty() && w.covered.contains(&nm) && w.covered.contains(&vendor));
     }
 
     #[test]
