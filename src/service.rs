@@ -7,6 +7,9 @@ use std::{env, fs, thread};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use serde::Serialize;
+
+use crate::print_json;
 
 pub const LABEL: &str = "time-machine-excluder.agent";
 
@@ -238,7 +241,7 @@ fn plist(program: &Path, config: Option<&Path>, log: &Path) -> String {
     )
 }
 
-fn install(config: Option<&Path>) -> Result<()> {
+fn install(config: Option<&Path>, json: bool) -> Result<()> {
     // A bad configuration should fail here, not in an agent launchd keeps restarting.
     let cfg = crate::config::Config::load(config)?;
     if cfg.roots.is_empty() {
@@ -276,70 +279,126 @@ fn install(config: Option<&Path>) -> Result<()> {
         }
         bail!("launchctl bootstrap failed: {said}");
     }
-    println!("Agent installed and started.\n  program  {}\n  launchd  {}\n  log      {}", program.display(), plist_path.display(), log.display());
+    // With --json, standard output carries the result and nothing else.
+    let say = |text: &str| if json { eprintln!("{text}") } else { println!("{text}") };
+    if json {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            program: &'a Path,
+            plist: &'a Path,
+            log: &'a Path,
+        }
+        print_json(&Out { program: &program, plist: &plist_path, log: &log })?;
+    } else {
+        println!("Agent installed and started.\n  program  {}\n  launchd  {}\n  log      {}", program.display(), plist_path.display(), log.display());
+    }
     if program.components().any(|c| c.as_os_str() == "target") {
-        println!(
-            "\nNote: this is a build-directory binary. The agent breaks if it moves; install time-machine-excluder somewhere permanent and run `time-machine-excluder service install` again."
+        say(
+            "\nNote: this is a build-directory binary. The agent breaks if it moves; install time-machine-excluder somewhere permanent and run `time-machine-excluder service install` again.",
         );
     }
     let gates: Vec<String> = cfg.permission_gates().iter().map(|gate| cfg.display(gate)).collect();
     if !gates.is_empty() {
-        println!(
+        say(&format!(
             "\nmacOS may now ask whether \"time-machine-excluder\" may access {}. Allow what holds projects of yours.\nEverything else is watched while those dialogs are open. Roots that leave such folders out (or `skip`) avoid the\ndialogs altogether.",
             gates.join(", ")
-        );
+        ));
     }
     Ok(())
 }
 
-fn uninstall() -> Result<()> {
+fn uninstall(json: bool) -> Result<()> {
     let plist_path = plist_path()?;
     if is_loaded() {
         unload()?;
     }
-    match fs::remove_file(&plist_path) {
-        Ok(()) => println!("Agent stopped and removed. Existing exclusions stay in place; `time-machine-excluder undo --all` removes them."),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("The agent was not installed."),
+    let removed = match fs::remove_file(&plist_path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e).with_context(|| format!("cannot remove {}", plist_path.display())),
+    };
+    let note = "Existing exclusions stay in place; `time-machine-excluder undo --all` removes them.";
+    if json {
+        #[derive(Serialize)]
+        struct Out {
+            removed: bool,
+        }
+        print_json(&Out { removed })?;
+        if removed {
+            eprintln!("{note}");
+        }
+    } else if removed {
+        println!("Agent stopped and removed. {note}");
+    } else {
+        println!("The agent was not installed.");
     }
     Ok(())
 }
 
-fn status() -> Result<ExitCode> {
+/// `service status --json`.
+#[derive(Serialize)]
+struct AgentStatus<'a> {
+    installed: bool,
+    loaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    plist: &'a Path,
+    log: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_tail: Option<&'a [&'a str]>,
+}
+
+fn status(json: bool) -> Result<ExitCode> {
     let plist_path = plist_path()?;
     let log = match fs::read_to_string(&plist_path).ok().and_then(|text| log_in_plist(&text)) {
         Some(log) => log,
         None => log_path()?,
     };
-    if !plist_path.exists() {
-        println!("The agent is not installed; {} sets it up.", Keeper::here().start());
-        return Ok(ExitCode::FAILURE);
-    }
-    let Some(info) = loaded() else {
-        println!("The agent is installed ({}) but launchd has not loaded it. {}", plist_path.display(), Keeper::here().reload());
-        return Ok(ExitCode::FAILURE);
+    let installed = plist_path.exists();
+    let info = if installed { loaded() } else { None };
+    let hint = match (installed, &info) {
+        (false, _) => Some(format!("The agent is not installed; {} sets it up.", Keeper::here().start())),
+        (true, None) => Some(format!("The agent is installed ({}) but launchd has not loaded it. {}", plist_path.display(), Keeper::here().reload())),
+        (true, Some(_)) => None,
     };
-    let field = |key: &str| info.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
-    let state = field("state =").unwrap_or_else(|| "unknown".into());
-    match field("pid =") {
-        Some(pid) => println!("The agent is {state} (pid {pid})."),
-        None => println!("The agent is {state}."),
-    }
-    if let Ok(text) = fs::read_to_string(&log) {
-        let lines: Vec<&str> = text.lines().collect();
-        println!("\nLast lines of {}:", log.display());
-        for line in &lines[lines.len().saturating_sub(8)..] {
-            println!("  {line}");
+    let field = |key: &str| -> Option<String> { info.as_deref()?.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string())) };
+    let state = info.is_some().then(|| field("state =").unwrap_or_else(|| "unknown".into()));
+    let pid = field("pid =");
+    let text = if info.is_some() { fs::read_to_string(&log).ok() } else { None };
+    let lines: Option<Vec<&str>> = text.as_deref().map(|text| text.lines().collect());
+    let tail = lines.as_deref().map(|lines| &lines[lines.len().saturating_sub(8)..]);
+
+    if json {
+        let pid = pid.as_deref().and_then(|pid| pid.parse().ok());
+        print_json(&AgentStatus { installed, loaded: info.is_some(), state: state.as_deref(), pid, plist: &plist_path, log: &log, log_tail: tail })?;
+        if let Some(hint) = &hint {
+            eprintln!("{hint}");
+        }
+    } else if let Some(hint) = &hint {
+        println!("{hint}");
+    } else {
+        let state = state.as_deref().unwrap_or("unknown");
+        match &pid {
+            Some(pid) => println!("The agent is {state} (pid {pid})."),
+            None => println!("The agent is {state}."),
+        }
+        if let Some(tail) = tail {
+            println!("\nLast lines of {}:", log.display());
+            for line in tail {
+                println!("  {line}");
+            }
         }
     }
-    Ok(if state == "running" { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if state.as_deref() == Some("running") { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-pub fn run(action: Action, config: Option<&Path>) -> Result<ExitCode> {
+pub fn run(action: Action, config: Option<&Path>, json: bool) -> Result<ExitCode> {
     match action {
-        Action::Install => install(config).map(|()| ExitCode::SUCCESS),
-        Action::Uninstall => uninstall().map(|()| ExitCode::SUCCESS),
-        Action::Status => status(),
+        Action::Install => install(config, json).map(|()| ExitCode::SUCCESS),
+        Action::Uninstall => uninstall(json).map(|()| ExitCode::SUCCESS),
+        Action::Status => status(json),
     }
 }
 

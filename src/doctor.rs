@@ -4,29 +4,93 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::{env, fs};
 
+use anyhow::Result;
+use serde::Serialize;
+
 use crate::config::Config;
 use crate::engine::Engine;
 use crate::{exclusion, service};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ok,
+    Info,
+    Problem,
+}
+
+#[derive(Serialize)]
+struct Check {
+    section: &'static str,
+    status: Status,
+    message: String,
+    /// What to do about a problem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+}
+
 struct Report {
-    problems: usize,
+    section: &'static str,
+    checks: Vec<Check>,
 }
 
 impl Report {
-    fn ok(&self, text: impl AsRef<str>) {
-        println!("  ✓ {}", text.as_ref());
+    fn section(&mut self, name: &'static str) {
+        self.section = name;
     }
 
-    fn info(&self, text: impl AsRef<str>) {
-        println!("  · {}", text.as_ref());
+    fn push(&mut self, status: Status, message: impl Into<String>, fix: Option<String>) {
+        self.checks.push(Check { section: self.section, status, message: message.into(), fix });
     }
 
-    fn bad(&mut self, text: impl AsRef<str>, hint: impl AsRef<str>) {
-        self.problems += 1;
-        println!("  ✗ {}", text.as_ref());
-        for line in hint.as_ref().lines() {
-            println!("      {line}");
+    fn ok(&mut self, text: impl Into<String>) {
+        self.push(Status::Ok, text, None);
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.push(Status::Info, text, None);
+    }
+
+    fn bad(&mut self, text: impl Into<String>, fix: impl Into<String>) {
+        self.push(Status::Problem, text, Some(fix.into()));
+    }
+
+    fn finish(self, json: bool) -> Result<ExitCode> {
+        let version = env!("CARGO_PKG_VERSION");
+        let problems = self.checks.iter().filter(|c| c.status == Status::Problem).count();
+        if json {
+            #[derive(Serialize)]
+            struct Out<'a> {
+                version: &'a str,
+                problems: usize,
+                checks: &'a [Check],
+            }
+            crate::print_json(&Out { version, problems, checks: &self.checks })?;
+        } else {
+            println!("time-machine-excluder {version}");
+            let mut section = "";
+            for check in &self.checks {
+                if check.section != section {
+                    section = check.section;
+                    println!("\n{section}");
+                }
+                let mark = match check.status {
+                    Status::Ok => '✓',
+                    Status::Info => '·',
+                    Status::Problem => '✗',
+                };
+                println!("  {mark} {}", check.message);
+                for line in check.fix.iter().flat_map(|fix| fix.lines()) {
+                    println!("      {line}");
+                }
+            }
+            match problems {
+                0 => println!("\nNo problems found."),
+                1 => println!("\n1 problem found."),
+                n => println!("\n{n} problems found."),
+            }
         }
+        Ok(if problems == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
     }
 }
 
@@ -43,18 +107,15 @@ fn readable(dir: &Path) -> Result<(), std::io::Error> {
     fs::read_dir(dir).map(|_| ())
 }
 
-pub fn run(config: Option<&Path>) -> ExitCode {
-    let mut r = Report { problems: 0 };
+pub fn run(config: Option<&Path>, json: bool) -> Result<ExitCode> {
+    let mut r = Report { section: "Config", checks: Vec::new() };
     let exe = env::current_exe().ok();
-    println!("time-machine-excluder {}\n", env!("CARGO_PKG_VERSION"));
 
-    println!("Config");
     let engine = match Config::load(config) {
         Ok(cfg) => Engine::new(cfg),
         Err(err) => {
             r.bad(format!("{err:#}"), "Fix the file, or move it away to run with the defaults.");
-            println!("\n1 problem found.");
-            return ExitCode::FAILURE;
+            return r.finish(json);
         }
     };
     let cfg = &engine.cfg;
@@ -64,7 +125,7 @@ pub fn run(config: Option<&Path>) -> ExitCode {
         r.ok(format!("no config file, using the defaults ({} would be read)", cfg.display(&cfg.path)));
     }
 
-    println!("\nFolders");
+    r.section("Folders");
     for missing in &cfg.missing_roots {
         r.bad(format!("root {} does not exist", cfg.display(missing)), "Remove it from `roots` in the config, or create it.");
     }
@@ -97,7 +158,7 @@ pub fn run(config: Option<&Path>) -> ExitCode {
         );
     }
 
-    println!("\nTime Machine");
+    r.section("Time Machine");
     match exclusion_round_trip() {
         Ok(()) => r.ok("exclusions can be set and cleared"),
         Err(e) => r.bad(format!("setting an exclusion failed: {e}"), "time-machine-excluder cannot do its job on this system."),
@@ -110,7 +171,7 @@ pub fn run(config: Option<&Path>) -> ExitCode {
         _ => r.info("could not ask tmutil about backup destinations"),
     }
 
-    println!("\nGit");
+    r.section("Git");
     r.info(if cfg.repos_only { "rules apply only inside git repositories (repos_only)" } else { "rules apply everywhere (repos_only is off)" });
     match (cfg.keep_tracked, engine.git.path()) {
         (false, _) => r.info("keep_tracked is off: directories with tracked files are not protected"),
@@ -120,7 +181,7 @@ pub fn run(config: Option<&Path>) -> ExitCode {
         }
     }
 
-    println!("\nBackground agent");
+    r.section("Background agent");
     match (service::plist_path().map(|p| p.exists()).unwrap_or(false), service::is_loaded()) {
         (false, _) => r.info(format!("not installed; {} makes exclusion automatic", service::Keeper::here().start())),
         (true, true) => r.ok("installed and loaded (`time-machine-excluder service status` shows its log)"),
@@ -130,10 +191,5 @@ pub fn run(config: Option<&Path>) -> ExitCode {
         r.info("the agent runs with its own permissions; its log reports folders it cannot read");
     }
 
-    match r.problems {
-        0 => println!("\nNo problems found."),
-        1 => println!("\n1 problem found."),
-        n => println!("\n{n} problems found."),
-    }
-    if r.problems == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    r.finish(json)
 }

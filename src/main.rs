@@ -22,11 +22,20 @@ use engine::{Action, Engine, KeepWhy, Reason, Record, Verdict};
 use git::{Git, Tracking};
 
 #[derive(Parser)]
-#[command(name = "time-machine-excluder", version, about = "Keeps dependency and build directories out of Time Machine backups")]
+#[command(
+    name = "time-machine-excluder",
+    version,
+    about = "Keeps dependency and build directories out of Time Machine backups",
+    after_help = "Start with `doctor` when something seems wrong, `why DIR` for one directory, `scan -n` to see what a scan would change.\n\
+                  With --json, every command but `watch` prints its result as JSON on standard output, and its messages on standard error."
+)]
 struct Cli {
     /// Read this config file instead of ~/.config/time-machine-excluder/config.toml
     #[arg(long, global = true, env = "TIME_MACHINE_EXCLUDER_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Print the result as JSON on standard output (messages go to standard error)
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -43,8 +52,6 @@ enum Cmd {
         /// Also list directories that were already excluded
         #[arg(short, long)]
         verbose: bool,
-        #[arg(long)]
-        json: bool,
     },
     /// Stay running and exclude new directories the moment they appear
     Watch {
@@ -56,11 +63,7 @@ enum Cmd {
         dry_run: bool,
     },
     /// Explain what time-machine-excluder makes of one directory
-    Why {
-        path: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
+    Why { path: PathBuf },
     /// List the directories that are excluded from Time Machine
     List {
         /// Only exclusions set by time-machine-excluder
@@ -69,13 +72,14 @@ enum Cmd {
         /// Measure how much disk space each one holds
         #[arg(long)]
         sizes: bool,
-        #[arg(long)]
-        json: bool,
     },
     /// Exclude directories by hand, whatever the rules say
     Exclude {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+        /// Show what would be excluded without changing anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
     },
     /// Put directories back into the backup and keep them there
     Undo {
@@ -111,17 +115,29 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let load = || Config::load(cli.config.as_deref()).map(Engine::new);
+    let json = cli.json;
     match cli.command {
-        Cmd::Scan { paths, dry_run, verbose, json } => cmd_scan(&load()?, &paths, dry_run, verbose, json),
+        Cmd::Scan { paths, dry_run, verbose } => cmd_scan(&load()?, &paths, dry_run, verbose, json),
+        Cmd::Watch { .. } if json => bail!("watch keeps running and writes a log; --json does not apply to it"),
         Cmd::Watch { rescan_hours, dry_run } => watch::run(load()?, cli.config.as_deref(), rescan_hours, dry_run).map(|()| ExitCode::SUCCESS),
-        Cmd::Why { path, json } => cmd_why(&load()?, &path, json),
-        Cmd::List { mine, sizes, json } => cmd_list(&load()?, mine, sizes, json),
-        Cmd::Exclude { paths } => cmd_exclude(&load()?, &paths),
-        Cmd::Undo { paths, all, dry_run } => cmd_undo(&load()?, &paths, all, dry_run),
-        Cmd::Rules => cmd_rules(&load()?),
-        Cmd::Service { action } => service::run(action, cli.config.as_deref()),
-        Cmd::Doctor => Ok(doctor::run(cli.config.as_deref())),
+        Cmd::Why { path } => cmd_why(&load()?, &path, json),
+        Cmd::List { mine, sizes } => cmd_list(&load()?, mine, sizes, json),
+        Cmd::Exclude { paths, dry_run } => cmd_exclude(&load()?, &paths, dry_run, json),
+        Cmd::Undo { paths, all, dry_run } => cmd_undo(&load()?, &paths, all, dry_run, json),
+        Cmd::Rules => cmd_rules(&load()?, json),
+        Cmd::Service { action } => service::run(action, cli.config.as_deref(), json),
+        Cmd::Doctor => doctor::run(cli.config.as_deref(), json),
     }
+}
+
+/// The result of a command, for `--json`.
+pub fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn exit_status(failed: bool) -> ExitCode {
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 /// An existing directory given on the command line, as a canonical path.
@@ -187,9 +203,13 @@ fn cmd_scan(engine: &Engine, paths: &[PathBuf], dry_run: bool, verbose: bool, js
             records: &'a [Record],
             unreadable: &'a [PathBuf],
         }
-        let out =
-            Out { dry_run, directories_seen: report.dirs, seconds: report.elapsed.as_secs_f64(), records: &report.records, unreadable: &report.unreadable };
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        print_json(&Out {
+            dry_run,
+            directories_seen: report.dirs,
+            seconds: report.elapsed.as_secs_f64(),
+            records: &report.records,
+            unreadable: &report.unreadable,
+        })?;
     } else {
         for rec in &report.records {
             if verbose || !quiet(rec.action) {
@@ -217,7 +237,7 @@ fn cmd_scan(engine: &Engine, paths: &[PathBuf], dry_run: bool, verbose: bool, js
         }
         print_unreadable(cfg, &report.unreadable);
     }
-    Ok(if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+    Ok(exit_status(failed > 0))
 }
 
 #[derive(Serialize)]
@@ -285,7 +305,7 @@ fn cmd_why(engine: &Engine, path: &Path, json: bool) -> Result<ExitCode> {
     };
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&why)?);
+        print_json(&why)?;
         return Ok(ExitCode::SUCCESS);
     }
     println!("{}\n", cfg.display(&why.path));
@@ -313,7 +333,8 @@ fn cmd_list(engine: &Engine, mine: bool, sizes: bool, json: bool) -> Result<Exit
         scan::measure(&mut fp.excluded);
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&fp.excluded)?);
+        print_json(&fp.excluded)?;
+        print_unreadable(cfg, &fp.unreadable);
         return Ok(ExitCode::SUCCESS);
     }
     for item in &fp.excluded {
@@ -348,27 +369,47 @@ fn cmd_list(engine: &Engine, mine: bool, sizes: bool, json: bool) -> Result<Exit
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_exclude(engine: &Engine, paths: &[PathBuf]) -> Result<ExitCode> {
-    let mut failed = false;
-    for path in paths {
-        let path = directory_arg(path)?;
-        exclusion::set_keep_marker(&path, false).with_context(|| format!("{}", path.display()))?;
-        let verdict = match engine.verdict(&path, true) {
-            v @ (Verdict::Covered(_) | Verdict::AlreadyExcluded { .. }) => v,
-            _ => Verdict::Exclude { reason: Reason::Manual },
-        };
-        let rec = engine.apply(&path, verdict, false);
-        failed |= rec.action == Action::Failed;
-        print_record(&engine.cfg, &rec);
-    }
-    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+/// What `exclude` and `undo` did, for `--json`.
+#[derive(Serialize)]
+struct Changes<'a> {
+    dry_run: bool,
+    records: &'a [Record],
 }
 
-fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool) -> Result<ExitCode> {
+/// One line per directory, or JSON; failure if any directory failed.
+fn print_changes(cfg: &Config, records: &[Record], dry_run: bool, json: bool) -> Result<ExitCode> {
+    if json {
+        print_json(&Changes { dry_run, records })?;
+    } else {
+        for rec in records {
+            print_record(cfg, rec);
+        }
+    }
+    Ok(exit_status(records.iter().any(|r| r.action == Action::Failed)))
+}
+
+fn cmd_exclude(engine: &Engine, paths: &[PathBuf], dry_run: bool, json: bool) -> Result<ExitCode> {
+    let paths: Vec<PathBuf> = paths.iter().map(|p| directory_arg(p)).collect::<Result<_>>()?;
+    let records: Vec<Record> = paths
+        .into_iter()
+        .map(|path| {
+            if !dry_run && let Err(e) = exclusion::set_keep_marker(&path, false) {
+                return Record { path, action: Action::Failed, reason: None, detail: Some(e.to_string()) };
+            }
+            let verdict = match engine.verdict(&path, true) {
+                v @ (Verdict::Covered(_) | Verdict::AlreadyExcluded { .. }) => v,
+                _ => Verdict::Exclude { reason: Reason::Manual },
+            };
+            engine.apply(&path, verdict, dry_run)
+        })
+        .collect();
+    print_changes(&engine.cfg, &records, dry_run, json)
+}
+
+fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool, json: bool) -> Result<ExitCode> {
     let cfg = &engine.cfg;
     let done = if dry_run { Action::WouldInclude } else { Action::Included };
-    let mut failed = false;
-    let mut include = |path: &Path, keep: bool, detail: Option<String>| {
+    let include = |path: &Path, keep: bool, detail: Option<String>| {
         let mut rec = Record { path: path.to_path_buf(), action: done, reason: None, detail };
         if !dry_run {
             // Mark first: a running agent reacts to the attribute change at once
@@ -377,10 +418,9 @@ fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool) -> Res
             if let Err(e) = result {
                 rec.action = Action::Failed;
                 rec.detail = Some(e.to_string());
-                failed = true;
             }
         }
-        print_record(cfg, &rec);
+        rec
     };
 
     if all {
@@ -390,46 +430,67 @@ fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool) -> Res
         }
         let fp = scan::footprint(engine, &cfg.roots);
         let mine: Vec<_> = fp.excluded.iter().filter(|l| l.managed.is_some()).collect();
-        for item in &mine {
-            include(&item.path, false, item.managed.clone());
+        let records: Vec<Record> = mine
+            .iter()
+            .map(|item| include(&item.path, false, item.managed.clone()))
+            .chain(fp.keep_marked.iter().map(|path| include(path, false, Some("keep mark removed".into()))))
+            .collect();
+        let status = print_changes(cfg, &records, dry_run, json)?;
+        if !json {
+            println!(
+                "\n{} exclusion{} and {} keep mark{} {}.",
+                mine.len(),
+                plural(mine.len()),
+                fp.keep_marked.len(),
+                plural(fp.keep_marked.len()),
+                if dry_run { "would be removed" } else { "removed" }
+            );
         }
-        for path in &fp.keep_marked {
-            include(path, false, Some("keep mark removed".into()));
-        }
-        println!(
-            "\n{} exclusion{} and {} keep mark{} {}.",
-            mine.len(),
-            plural(mine.len()),
-            fp.keep_marked.len(),
-            plural(fp.keep_marked.len()),
-            if dry_run { "would be removed" } else { "removed" }
-        );
-        return Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS });
+        return Ok(status);
     }
 
-    for path in paths {
-        let path = directory_arg(path)?;
-        if !exclusion::is_excluded(&path) {
-            match exclusion::excluded_ancestor(&path) {
-                Some(by) => println!("{} is not excluded itself; it is inside {}, undo that instead", cfg.display(&path), cfg.display(by)),
-                None => println!("{} is not excluded", cfg.display(&path)),
+    let paths: Vec<PathBuf> = paths.iter().map(|p| directory_arg(p)).collect::<Result<_>>()?;
+    let records: Vec<Record> = paths
+        .into_iter()
+        .map(|path| {
+            if !exclusion::is_excluded(&path) {
+                let detail = exclusion::excluded_ancestor(&path).map(|by| format!("inside {}, undo that instead", cfg.display(by)));
+                return Record { path, action: Action::NotExcluded, reason: None, detail };
             }
-            continue;
-        }
-        // Without a mark the next scan would exclude a matching directory again.
-        let matches = engine.classify(&path).is_some();
-        include(&path, matches, matches.then(|| "marked to keep; `time-machine-excluder exclude` reverses this".into()));
-    }
-    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+            // Without a mark the next scan would exclude a matching directory again.
+            let matches = engine.classify(&path).is_some();
+            include(&path, matches, matches.then(|| "marked to keep; `time-machine-excluder exclude` reverses this".into()))
+        })
+        .collect();
+    print_changes(cfg, &records, dry_run, json)
 }
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-fn cmd_rules(engine: &Engine) -> Result<ExitCode> {
+fn cmd_rules(engine: &Engine, json: bool) -> Result<ExitCode> {
     let cfg = &engine.cfg;
     let rules = cfg.rules.describe();
+    if json {
+        #[derive(Serialize)]
+        struct Rule<'a> {
+            id: &'a str,
+            dir: &'a str,
+            sentinels: &'a [String],
+        }
+        #[derive(Serialize)]
+        struct Out<'a> {
+            rules: Vec<Rule<'a>>,
+            caches: &'a [PathBuf],
+            keep: &'a [String],
+            repos_only: bool,
+            keep_tracked: bool,
+        }
+        let rules = rules.iter().map(|(id, dir, sentinels)| Rule { id, dir, sentinels }).collect();
+        print_json(&Out { rules, caches: &cfg.caches, keep: &cfg.keep_patterns, repos_only: cfg.repos_only, keep_tracked: cfg.keep_tracked })?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let width = rules.iter().map(|(id, ..)| id.len()).max().unwrap_or(0);
     println!("A directory is excluded when its name matches and one of the sentinel files sits beside it.\n");
     for (id, _dir, sentinels) in &rules {

@@ -19,4 +19,5 @@ nix build
 - A background process that opens Desktop, Documents or Downloads puts a permission dialog on the screen; see the gates in `src/watch.rs`.
 - Every decision goes through `src/engine.rs`.
 - English throughout. A new config key also goes into `config.example.toml` and the README.
+- A new command also takes `--json`: its result alone on standard output, messages on standard error.
 - A release is the tag `v<version>`, matching `Cargo.toml`; `release.yml` publishes the archive the Homebrew formula in `nakanoasaservice/homebrew-tap` downloads.

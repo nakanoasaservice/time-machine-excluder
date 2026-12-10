@@ -58,18 +58,18 @@ These decisions are revisited. A directory the program excluded on its own judge
 
 | Command | What it does |
 | --- | --- |
-| `scan [DIR…] [-n] [-v] [--json]` | One pass over the configured roots, or the given directories. |
+| `scan [DIR…] [-n] [-v]` | One pass over the configured roots, or the given directories. |
 | `watch [-n]` | Stay running: scan, then react to filesystem events. |
-| `why DIR [--json]` | Explain the decision about one directory. |
-| `list [--mine] [--sizes] [--json]` | List excluded directories. |
-| `exclude DIR…` | Exclude by hand, whatever the rules say. |
+| `why DIR` | Explain the decision about one directory. |
+| `list [--mine] [--sizes]` | List excluded directories. |
+| `exclude DIR… [-n]` | Exclude by hand, whatever the rules say. |
 | `undo DIR…` | Put a directory back and mark it to stay. |
 | `undo --all [-n]` | Remove every exclusion and keep mark the program has set. |
 | `rules` | Show the active rules. |
 | `service install\|uninstall\|status` | Manage the background agent. |
 | `doctor` | Check config, folder access, the exclusion API, git and the agent. |
 
-`-n` is `--dry-run`. Exit status: `0` success, `1` something could not be excluded or `doctor` found a problem, `2` usage or config error.
+`-n` is `--dry-run`. `--json` makes every command but `watch` print its result as JSON on standard output; messages go to standard error. Exit status: `0` success, `1` something could not be excluded or `doctor` found a problem, `2` usage or config error.
 
 ## Configuration
 

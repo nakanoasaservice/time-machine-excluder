@@ -147,6 +147,45 @@ fn scan_why_list_undo_round_trip() {
 }
 
 #[test]
+fn every_command_but_watch_answers_in_json() {
+    let s = Sandbox::new(PLAIN_DIRS);
+    let notes = s.dir("notes");
+    let notes = notes.to_str().unwrap();
+    let web = s.dir("web");
+
+    let dry = s.json(&["exclude", "-n", "--json", notes]);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(actions(&dry, "would_exclude"), [notes]);
+    assert!(!s.excluded("notes"), "a dry run changes nothing");
+
+    // Before the command or after it.
+    let done = s.json(&["--json", "exclude", notes]);
+    assert_eq!(actions(&done, "excluded"), [notes]);
+    assert!(s.excluded("notes"));
+
+    let undone = s.json(&["undo", "--json", notes, web.to_str().unwrap()]);
+    assert_eq!(actions(&undone, "included"), [notes]);
+    assert_eq!(actions(&undone, "not_excluded"), [web.to_str().unwrap()]);
+    assert!(!s.excluded("notes"));
+
+    let rules = s.json(&["rules", "--json"]);
+    assert!(rules["rules"].as_array().unwrap().iter().any(|r| r["id"] == "javascript/node_modules"), "{rules}");
+    assert_eq!(rules["repos_only"], false);
+
+    // Their exit status depends on the machine; their output must parse all the same.
+    let parsed = |args: &[&str]| {
+        let out = s.run(args);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}\n{}", String::from_utf8_lossy(&out.stdout)))
+    };
+    assert!(parsed(&["doctor", "--json"])["checks"].as_array().is_some_and(|c| !c.is_empty()));
+    assert!(parsed(&["service", "status", "--json"])["installed"].is_boolean());
+
+    let watch = s.run(&["watch", "--json"]);
+    assert_eq!(watch.status.code(), Some(2));
+    assert!(watch.stdout.is_empty());
+}
+
+#[test]
 fn exclusions_set_by_others_are_respected_and_never_undone() {
     let s = Sandbox::new(PLAIN_DIRS);
     let target = s.dir("crate/target");
