@@ -1,0 +1,372 @@
+//! End-to-end tests: run the real binary against throwaway directory trees and
+//! check the extended attributes Time Machine reads.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const TM_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+/// Most fixtures are plain directories, so let rules apply outside repositories.
+const PLAIN_DIRS: &str = "repos_only = false\n";
+
+struct Sandbox {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    config: PathBuf,
+}
+
+impl Sandbox {
+    /// `extra_config` is appended to a config whose only root is the sandbox.
+    /// Top-level keys must come before any `[table]` in it.
+    fn new(extra_config: &str) -> Sandbox {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        let config = base.join("config.toml");
+        fs::write(&config, format!("roots = [{:?}]\n{extra_config}", root.to_str().unwrap())).unwrap();
+        Sandbox { _tmp: tmp, root, config }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_daneel"));
+        cmd.arg("--config").arg(&self.config).args(args);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn stdout(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(out.status.success(), "daneel {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.stdout(args)).unwrap()
+    }
+
+    fn dir(&self, rel: &str) -> PathBuf {
+        let path = self.root.join(rel);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn file(&self, rel: &str, content: &str) {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn excluded(&self, rel: &str) -> bool {
+        is_excluded(&self.root.join(rel))
+    }
+}
+
+fn is_excluded(path: &Path) -> bool {
+    matches!(xattr::get(path, TM_XATTR), Ok(Some(_)))
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .expect("tests need git on PATH");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn actions(report: &Value, action: &str) -> Vec<String> {
+    report["records"].as_array().unwrap().iter().filter(|r| r["action"] == action).map(|r| r["path"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn scan_why_list_undo_round_trip() {
+    let s = Sandbox::new(PLAIN_DIRS);
+    s.dir("web/node_modules/left-pad");
+    s.file("web/package.json", "{}");
+    s.dir("notes/node_modules"); // no package.json beside it
+    s.file("py/.ruff_cache/CACHEDIR.TAG", TAG);
+
+    // Dry run reports, changes nothing.
+    let dry = s.json(&["scan", "--dry-run", "--json"]);
+    assert_eq!(actions(&dry, "would_exclude").len(), 2);
+    assert!(!s.excluded("web/node_modules"));
+
+    // Real run.
+    let report = s.json(&["scan", "--json"]);
+    assert_eq!(actions(&report, "excluded").len(), 2);
+    assert!(s.excluded("web/node_modules") && s.excluded("py/.ruff_cache"));
+    assert!(!s.excluded("notes/node_modules"));
+    assert!(!s.excluded("web"));
+
+    // Idempotent, and nothing is remembered outside the filesystem.
+    let again = s.json(&["scan", "--json"]);
+    assert_eq!((actions(&again, "excluded").len(), actions(&again, "already_excluded").len()), (0, 2));
+
+    // why
+    let why = s.json(&["why", s.root.join("web/node_modules").to_str().unwrap(), "--json"]);
+    assert_eq!(why["excluded"], true);
+    assert_eq!(why["excluded_by"], "daneel (rule:javascript/node_modules)");
+    let inner = s.json(&["why", s.root.join("web/node_modules/left-pad").to_str().unwrap(), "--json"]);
+    assert_eq!(inner["excluded"], false);
+    assert!(inner["covered_by"].as_str().unwrap().ends_with("web/node_modules"));
+    let plain = s.stdout(&["why", s.root.join("notes/node_modules").to_str().unwrap()]);
+    assert!(plain.contains("included in backups") && plain.contains("left alone"), "{plain}");
+
+    // list
+    let listed = s.json(&["list", "--mine", "--sizes", "--json"]);
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert!(listed[0]["bytes"].is_u64());
+
+    // undo sticks: the next scan leaves the directory alone ...
+    s.stdout(&["undo", s.root.join("web/node_modules").to_str().unwrap()]);
+    assert!(!s.excluded("web/node_modules"));
+    let after_undo = s.json(&["scan", "--json"]);
+    assert_eq!(actions(&after_undo, "kept").len(), 1);
+    assert!(!s.excluded("web/node_modules"));
+    // ... until the user asks for it again.
+    s.stdout(&["exclude", s.root.join("web/node_modules").to_str().unwrap()]);
+    assert!(s.excluded("web/node_modules"));
+
+    // undo --all removes everything daneel set.
+    s.stdout(&["exclude", s.root.join("notes").to_str().unwrap()]);
+    let out = s.stdout(&["undo", "--all"]);
+    assert!(out.contains("3 exclusions"), "{out}");
+    assert!(!s.excluded("web/node_modules") && !s.excluded("py/.ruff_cache") && !s.excluded("notes"));
+}
+
+#[test]
+fn exclusions_set_by_others_are_respected_and_never_undone() {
+    let s = Sandbox::new(PLAIN_DIRS);
+    let target = s.dir("crate/target");
+    s.file("crate/Cargo.toml", "");
+    // Cargo excludes target/ itself; simulate that with a bare attribute.
+    xattr::set(&target, TM_XATTR, b"com.apple.backupd").unwrap();
+
+    let report = s.json(&["scan", "--json"]);
+    assert_eq!(actions(&report, "already_excluded").len(), 1);
+    assert_eq!(s.json(&["list", "--mine", "--json"]).as_array().unwrap().len(), 0);
+    assert_eq!(s.json(&["list", "--json"]).as_array().unwrap().len(), 1);
+    s.stdout(&["undo", "--all"]);
+    assert!(is_excluded(&target), "undo --all only touches daneel's own exclusions");
+}
+
+#[test]
+fn git_tracked_directories_stay_in_the_backup() {
+    let s = Sandbox::new("");
+    s.file("svc/go.mod", "module svc\n");
+    s.file("svc/vendor/dep/dep.go", "package dep\n");
+    s.file("svc/package.json", "{}");
+    s.dir("svc/node_modules/x");
+    git(&s.root.join("svc"), &["init", "-q"]);
+    git(&s.root.join("svc"), &["add", "go.mod", "vendor"]);
+
+    let report = s.json(&["scan", "--json"]);
+    assert!(s.excluded("svc/node_modules"), "untracked dependency directory is excluded");
+    assert!(!s.excluded("svc/vendor"), "committed vendor/ is kept");
+    let kept = actions(&report, "kept");
+    assert_eq!(kept.len(), 1);
+    let why = s.stdout(&["why", s.root.join("svc/vendor").to_str().unwrap()]);
+    assert!(why.contains("contains files tracked by git"), "{why}");
+}
+
+#[test]
+fn outside_repositories_only_explicit_markers_count() {
+    let s = Sandbox::new("");
+    // A tool bundle that merely looks like a project: left alone by default.
+    s.dir("editor/extensions/ext/node_modules/dep");
+    s.file("editor/extensions/ext/package.json", "{}");
+    s.file("scratch/.pytest_cache/CACHEDIR.TAG", TAG);
+    // The same layout inside a repository (here: a worktree-style `.git` file).
+    s.dir("wt/feature/node_modules");
+    s.file("wt/feature/package.json", "{}");
+    s.file("wt/feature/.git", "gitdir: /nowhere\n");
+    s.file("repo/package.json", "{}");
+    s.dir("repo/node_modules");
+    git(&s.root.join("repo"), &["init", "-q"]);
+
+    let report = s.json(&["scan", "--json"]);
+    assert_eq!(actions(&report, "outside_repo").len(), 1);
+    assert!(!s.excluded("editor/extensions/ext/node_modules"));
+    assert!(s.excluded("scratch/.pytest_cache"), "CACHEDIR.TAG counts anywhere");
+    assert!(s.excluded("repo/node_modules"));
+    assert!(!s.excluded("wt/feature/node_modules"), "a repository git cannot read is kept, not guessed at");
+    assert_eq!(actions(&report, "kept").len(), 1);
+
+    let text = s.stdout(&["scan"]);
+    assert!(text.contains("1 matching directory outside git repositories left alone"), "{text}");
+    let why = s.stdout(&["why", s.root.join("editor/extensions/ext/node_modules").to_str().unwrap()]);
+    assert!(why.contains("not inside a git repository"), "{why}");
+}
+
+#[test]
+fn config_keep_caches_and_custom_rules() {
+    let s = Sandbox::new(
+        r#"
+repos_only = false
+keep = ["**/fixtures/node_modules"]
+[rules]
+disable = ["python/dist"]
+[[rules.extra]]
+dir = "generated"
+sentinels = ["codegen.yml"]
+"#,
+    );
+    let cache = s.root.parent().unwrap().join("big-cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(&s.config, format!("{}\n[caches]\npaths = [{:?}]\n", fs::read_to_string(&s.config).unwrap(), cache.to_str().unwrap())).unwrap();
+
+    s.dir("app/fixtures/node_modules");
+    s.file("app/fixtures/package.json", "{}");
+    s.dir("app/generated");
+    s.file("app/codegen.yml", "");
+    s.dir("lib/dist");
+    s.file("lib/setup.py", "");
+
+    s.stdout(&["scan"]);
+    assert!(!s.excluded("app/fixtures/node_modules"), "keep pattern");
+    assert!(s.excluded("app/generated"), "custom rule");
+    assert!(!s.excluded("lib/dist"), "disabled rule");
+    assert!(is_excluded(&cache), "cache path outside the roots");
+    let rules = s.stdout(&["rules"]);
+    assert!(rules.contains("custom/generated") && !rules.contains("python/dist"), "{rules}");
+
+    // A broken config is an error, not a silent fallback to defaults.
+    fs::write(&s.config, "rootz = 1").unwrap();
+    let out = s.run(&["scan"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("rootz"));
+}
+
+struct Agent {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Agent {
+    fn start(s: &Sandbox) -> Agent {
+        let mut child = s.command(&["watch"]).stderr(Stdio::piped()).spawn().unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let agent = Agent { child, lines };
+        agent.wait_for_log("watching");
+        agent
+    }
+
+    fn wait_for_log(&self, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(_) => {}
+                Err(_) => panic!("the agent never logged {needle:?}"),
+            }
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn eventually(what: &str, check: impl Fn() -> bool) -> Duration {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        if check() {
+            return started.elapsed();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[test]
+fn watch_excludes_directories_as_they_appear() {
+    let s = Sandbox::new(PLAIN_DIRS);
+    s.dir("old/node_modules");
+    s.file("old/package.json", "{}");
+    let agent = Agent::start(&s);
+    assert!(s.excluded("old/node_modules"), "the initial scan covers what already exists");
+
+    // 1. A dependency directory appears next to its sentinel. The pause lets the
+    //    sentinel's own event pass first, so the directory's event must do the work.
+    s.file("web/package.json", "{}");
+    std::thread::sleep(Duration::from_millis(900));
+    s.dir("web/node_modules");
+    let took = eventually("new node_modules is excluded", || s.excluded("web/node_modules"));
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+
+    // 2. Lots of activity inside it (nested matches included) changes nothing else.
+    for i in 0..300 {
+        s.file(&format!("web/node_modules/pkg{i}/package.json"), "{}");
+        s.dir(&format!("web/node_modules/pkg{i}/node_modules"));
+    }
+    // 3. The sentinel shows up after the directory. Wait until the directory's own
+    //    event has been handled, so only the sentinel's event can trigger this.
+    s.dir("crate/target/debug");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(!s.excluded("crate/target"), "no sentinel yet");
+    s.file("crate/Cargo.toml", "[package]");
+    eventually("target is excluded once Cargo.toml exists", || s.excluded("crate/target"));
+    assert!(!s.excluded("web/node_modules/pkg7/node_modules"), "nothing inside an excluded tree is touched");
+
+    // 4. A cache announces itself with CACHEDIR.TAG.
+    s.file("py/.mypy_cache/CACHEDIR.TAG", TAG);
+    eventually("tagged cache is excluded", || s.excluded("py/.mypy_cache"));
+
+    // 5. rm -rf && reinstall: the fresh directory has no attribute until daneel sees it.
+    fs::remove_dir_all(s.root.join("web/node_modules")).unwrap();
+    s.dir("web/node_modules");
+    eventually("recreated node_modules is excluded again", || s.excluded("web/node_modules"));
+
+    // 6. undo holds even while the agent is watching.
+    s.stdout(&["undo", s.root.join("crate/target").to_str().unwrap()]);
+    agent.wait_for_log("kept");
+    assert!(!s.excluded("crate/target"));
+
+    // 7. Directories without a sentinel are never touched.
+    s.dir("notes/node_modules");
+    s.dir("notes/build");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!s.excluded("notes/node_modules") && !s.excluded("notes/build"));
+}
+
+#[test]
+fn watch_picks_up_a_project_once_it_becomes_a_repository() {
+    // Scaffolding tools install dependencies first and run `git init` last.
+    let s = Sandbox::new("");
+    let _agent = Agent::start(&s);
+    s.file("app/package.json", "{}");
+    s.dir("app/node_modules/dep");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(!s.excluded("app/node_modules"), "not a repository yet");
+
+    git(&s.root.join("app"), &["init", "-q"]);
+    eventually("node_modules is excluded after git init", || s.excluded("app/node_modules"));
+
+    // From here on it behaves like any project.
+    s.dir("app/.next");
+    eventually(".next is excluded", || s.excluded("app/.next"));
+}

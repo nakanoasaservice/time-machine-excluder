@@ -1,0 +1,42 @@
+# daneel configuration. Copy to ~/.config/daneel/config.toml.
+# Every key is optional; the values shown are the defaults unless noted.
+
+# Directories to scan and watch. Paths may start with ~/.
+roots = ["~"]
+
+# Directories never entered. ~/Library and ~/.Trash are always skipped.
+skip = []
+
+# Never exclude these (and nothing below them). Absolute paths, ~/ paths,
+# or globs starting with **/. `*` does not cross a `/`; `**` does.
+keep = []
+# keep = ["~/code/legacy", "**/fixtures/node_modules"]
+
+# Rules ("node_modules next to package.json") only apply inside git
+# repositories. Outside of one, such a directory usually belongs to an
+# installed tool rather than to a project you can rebuild.
+repos_only = true
+
+# Never exclude a directory that contains files tracked by git.
+keep_tracked = true
+
+# Path to git, if it is not found automatically (see `daneel doctor`).
+# git = "/opt/homebrew/bin/git"
+
+[caches]
+# Exclude well-known global caches outright: ~/.cache, ~/.npm/_cacache,
+# ~/.npm/_npx, ~/.cargo/registry, ~/.cargo/git, ~/.rustup/toolchains,
+# ~/.gradle/caches, ~/.m2/repository, ~/.bun/install/cache, ~/go/pkg/mod, ...
+builtin = false
+# More directories to exclude whenever they exist.
+paths = []
+
+[rules]
+# Turn built-in rules off by id (`daneel rules` lists them).
+disable = []
+# disable = ["ruby/vendor", "python/dist"]
+
+# Add your own: `dir` is excluded when one of `sentinels` sits beside it.
+# [[rules.extra]]
+# dir = "generated"
+# sentinels = ["codegen.yml", "*.proto"]

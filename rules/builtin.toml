@@ -1,0 +1,288 @@
+# Built-in rules.
+#
+# A directory named `dir` is a candidate for exclusion only when one of its
+# `sentinels` exists right beside it (same parent directory). Sentinels may be
+# glob patterns (`*.csproj`). A rule's id is "<ecosystem>/<dir>"; use that id
+# under `[rules] disable = [...]` in the config to turn it off.
+#
+# Caches that announce themselves with a CACHEDIR.TAG file (uv's .venv,
+# .mypy_cache, .ruff_cache, .pytest_cache, Cargo's target, ...) need no rule:
+# the tag is honoured directly.
+#
+# This table started from asimov's data/sentinels.tsv
+# (https://github.com/AsimovMac/asimov, MIT License,
+# Copyright (c) Steve Grunwell and the Asimov contributors).
+
+# --- JavaScript / TypeScript -------------------------------------------------
+[[rule]]
+ecosystem = "javascript"
+dir = "node_modules"
+sentinels = ["package.json"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".next"
+sentinels = ["package.json"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".nuxt"
+sentinels = ["package.json"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".parcel-cache"
+sentinels = ["package.json"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".angular"
+sentinels = ["angular.json"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".svelte-kit"
+sentinels = ["svelte.config.js", "svelte.config.ts"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".astro"
+sentinels = ["astro.config.mjs", "astro.config.ts", "astro.config.js"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".turbo"
+sentinels = ["turbo.json", "package.json"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".wrangler"
+sentinels = ["wrangler.toml", "wrangler.jsonc", "wrangler.json"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = ".yarn"
+sentinels = [".yarnrc.yml"]
+
+[[rule]]
+ecosystem = "javascript"
+dir = "bower_components"
+sentinels = ["bower.json"]
+
+[[rule]]
+ecosystem = "moon"
+dir = "cache"
+sentinels = ["workspace.yml"]
+
+[[rule]]
+ecosystem = "elm"
+dir = "elm-stuff"
+sentinels = ["elm.json"]
+
+# --- Python ------------------------------------------------------------------
+[[rule]]
+ecosystem = "python"
+dir = ".venv"
+sentinels = ["pyproject.toml", "requirements.txt", "uv.lock"]
+
+[[rule]]
+ecosystem = "python"
+dir = "venv"
+sentinels = ["pyproject.toml", "requirements.txt"]
+
+[[rule]]
+ecosystem = "python"
+dir = ".tox"
+sentinels = ["tox.ini"]
+
+[[rule]]
+ecosystem = "python"
+dir = ".nox"
+sentinels = ["noxfile.py"]
+
+[[rule]]
+ecosystem = "python"
+dir = "__pypackages__"
+sentinels = ["pyproject.toml"]
+
+[[rule]]
+ecosystem = "python"
+dir = "build"
+sentinels = ["setup.py"]
+
+[[rule]]
+ecosystem = "python"
+dir = "dist"
+sentinels = ["setup.py"]
+
+# --- Rust / Go / JVM ---------------------------------------------------------
+[[rule]]
+ecosystem = "rust"
+dir = "target"
+sentinels = ["Cargo.toml"]
+
+[[rule]]
+ecosystem = "go"
+dir = "vendor"
+sentinels = ["go.mod"]
+
+[[rule]]
+ecosystem = "java"
+dir = "target"
+sentinels = ["pom.xml"]
+
+[[rule]]
+ecosystem = "gradle"
+dir = ".gradle"
+sentinels = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+
+[[rule]]
+ecosystem = "gradle"
+dir = "build"
+sentinels = ["build.gradle", "build.gradle.kts"]
+
+[[rule]]
+ecosystem = "scala"
+dir = "target"
+sentinels = ["build.sbt", "plugins.sbt"]
+
+[[rule]]
+ecosystem = "clojure"
+dir = "target"
+sentinels = ["project.clj", "deps.edn"]
+
+[[rule]]
+ecosystem = "clojure"
+dir = ".cpcache"
+sentinels = ["deps.edn"]
+
+[[rule]]
+ecosystem = "clojure"
+dir = ".shadow-cljs"
+sentinels = ["shadow-cljs.edn"]
+
+# --- PHP / Ruby --------------------------------------------------------------
+[[rule]]
+ecosystem = "php"
+dir = "vendor"
+sentinels = ["composer.json"]
+
+[[rule]]
+ecosystem = "ruby"
+dir = "vendor"
+sentinels = ["Gemfile"]
+
+# --- .NET --------------------------------------------------------------------
+[[rule]]
+ecosystem = "dotnet"
+dir = "bin"
+sentinels = ["*.csproj", "*.fsproj"]
+
+[[rule]]
+ecosystem = "dotnet"
+dir = "obj"
+sentinels = ["*.csproj", "*.fsproj"]
+
+# --- Swift / Apple -----------------------------------------------------------
+[[rule]]
+ecosystem = "swift"
+dir = ".build"
+sentinels = ["Package.swift"]
+
+[[rule]]
+ecosystem = "swift"
+dir = "Carthage"
+sentinels = ["Cartfile"]
+
+[[rule]]
+ecosystem = "swift"
+dir = "Pods"
+sentinels = ["Podfile"]
+
+[[rule]]
+ecosystem = "swift"
+dir = "DerivedData"
+sentinels = ["*.xcodeproj", "*.xcworkspace"]
+
+# --- Dart / Flutter ----------------------------------------------------------
+[[rule]]
+ecosystem = "dart"
+dir = ".dart_tool"
+sentinels = ["pubspec.yaml"]
+
+[[rule]]
+ecosystem = "dart"
+dir = "build"
+sentinels = ["pubspec.yaml"]
+
+# --- Elixir / OCaml / Haskell / Zig / R --------------------------------------
+[[rule]]
+ecosystem = "elixir"
+dir = "_build"
+sentinels = ["mix.exs"]
+
+[[rule]]
+ecosystem = "elixir"
+dir = "deps"
+sentinels = ["mix.exs"]
+
+[[rule]]
+ecosystem = "elixir"
+dir = ".build"
+sentinels = ["mix.exs"]
+
+[[rule]]
+ecosystem = "ocaml"
+dir = "_build"
+sentinels = ["dune-project"]
+
+[[rule]]
+ecosystem = "haskell"
+dir = ".stack-work"
+sentinels = ["stack.yaml"]
+
+[[rule]]
+ecosystem = "zig"
+dir = ".zig-cache"
+sentinels = ["build.zig"]
+
+[[rule]]
+ecosystem = "zig"
+dir = "zig-out"
+sentinels = ["build.zig"]
+
+[[rule]]
+ecosystem = "r"
+dir = "renv"
+sentinels = ["renv.lock"]
+
+# --- Infrastructure / tooling ------------------------------------------------
+[[rule]]
+ecosystem = "terraform"
+dir = ".terraform"
+sentinels = [".terraform.lock.hcl", "*.tf"]
+
+[[rule]]
+ecosystem = "terraform"
+dir = ".terragrunt-cache"
+sentinels = ["terragrunt.hcl"]
+
+[[rule]]
+ecosystem = "aws"
+dir = "cdk.out"
+sentinels = ["cdk.json"]
+
+[[rule]]
+ecosystem = "shell"
+dir = ".direnv"
+sentinels = [".envrc"]
+
+[[rule]]
+ecosystem = "vagrant"
+dir = ".vagrant"
+sentinels = ["Vagrantfile"]
+
+[[rule]]
+ecosystem = "godot"
+dir = ".godot"
+sentinels = ["project.godot"]

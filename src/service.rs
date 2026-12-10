@@ -1,0 +1,192 @@
+//! The background agent: a per-user LaunchAgent that runs `daneel watch`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Output};
+use std::{env, fs};
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+
+pub const LABEL: &str = "daneel.agent";
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// Start the agent now and at every login
+    Install,
+    /// Stop the agent and remove its launchd entry
+    Uninstall,
+    /// Show whether the agent is running, and its recent log
+    Status,
+}
+
+fn home() -> Result<PathBuf> {
+    env::home_dir().context("cannot determine the home directory")
+}
+
+pub fn plist_path() -> Result<PathBuf> {
+    Ok(home()?.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+}
+
+pub fn log_path() -> Result<PathBuf> {
+    Ok(home()?.join("Library/Logs/daneel.log"))
+}
+
+fn domain() -> String {
+    // SAFETY: getuid has no preconditions.
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+fn launchctl(args: &[&str]) -> Result<Output> {
+    Command::new("/bin/launchctl").args(args).output().context("cannot run launchctl")
+}
+
+/// `launchctl print` output for the agent, if launchd knows about it.
+fn loaded() -> Option<String> {
+    let out = launchctl(&["print", &format!("{}/{LABEL}", domain())]).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn is_loaded() -> bool {
+    loaded().is_some()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn plist(program: &Path, config: Option<&Path>, log: &Path) -> String {
+    let mut args = vec![program.to_string_lossy().into_owned()];
+    if let Some(config) = config {
+        args.extend(["--config".to_string(), config.to_string_lossy().into_owned()]);
+    }
+    args.push("watch".into());
+    let args: String = args.iter().map(|a| format!("\t\t<string>{}</string>\n", xml_escape(a))).collect();
+    let log = xml_escape(&log.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+{args}	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>{log}</string>
+	<key>StandardErrorPath</key>
+	<string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn install(config: Option<&Path>) -> Result<()> {
+    let program = env::current_exe().and_then(fs::canonicalize).context("cannot locate the daneel binary")?;
+    let config = config.map(fs::canonicalize).transpose().context("cannot resolve the config path")?;
+    let (plist_path, log) = (plist_path()?, log_path()?);
+    for dir in [plist_path.parent(), log.parent()].into_iter().flatten() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&plist_path, plist(&program, config.as_deref(), &log)).with_context(|| format!("cannot write {}", plist_path.display()))?;
+
+    if is_loaded() {
+        launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
+    }
+    let out = launchctl(&["bootstrap", &domain(), &plist_path.to_string_lossy()])?;
+    if !out.status.success() {
+        bail!("launchctl bootstrap failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    println!("Agent installed and started.\n  program  {}\n  launchd  {}\n  log      {}", program.display(), plist_path.display(), log.display());
+    if program.components().any(|c| c.as_os_str() == "target") {
+        println!(
+            "\nNote: this is a build-directory binary. The agent breaks if it moves; install daneel somewhere permanent and run `daneel service install` again."
+        );
+    }
+    println!(
+        "\nmacOS keeps background programs out of Desktop, Documents and Downloads. If you keep projects there, add\n  {}\nto System Settings > Privacy & Security > Full Disk Access, then run `daneel service install` again.",
+        program.display()
+    );
+    Ok(())
+}
+
+fn uninstall() -> Result<()> {
+    let plist_path = plist_path()?;
+    if is_loaded() {
+        let out = launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
+        if !out.status.success() {
+            bail!("launchctl bootout failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+    }
+    match fs::remove_file(&plist_path) {
+        Ok(()) => println!("Agent stopped and removed. Existing exclusions stay in place; `daneel undo --all` removes them."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("The agent was not installed."),
+        Err(e) => return Err(e).with_context(|| format!("cannot remove {}", plist_path.display())),
+    }
+    Ok(())
+}
+
+fn status() -> Result<ExitCode> {
+    let (plist_path, log) = (plist_path()?, log_path()?);
+    if !plist_path.exists() {
+        println!("The agent is not installed. `daneel service install` sets it up.");
+        return Ok(ExitCode::FAILURE);
+    }
+    let Some(info) = loaded() else {
+        println!("The agent is installed ({}) but launchd has not loaded it. Run `daneel service install` again.", plist_path.display());
+        return Ok(ExitCode::FAILURE);
+    };
+    let field = |key: &str| info.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
+    let state = field("state =").unwrap_or_else(|| "unknown".into());
+    match field("pid =") {
+        Some(pid) => println!("The agent is {state} (pid {pid})."),
+        None => println!("The agent is {state}."),
+    }
+    if let Ok(text) = fs::read_to_string(&log) {
+        let lines: Vec<&str> = text.lines().collect();
+        println!("\nLast lines of {}:", log.display());
+        for line in &lines[lines.len().saturating_sub(8)..] {
+            println!("  {line}");
+        }
+    }
+    Ok(if state == "running" { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+pub fn run(action: Action, config: Option<&Path>) -> Result<ExitCode> {
+    match action {
+        Action::Install => install(config).map(|()| ExitCode::SUCCESS),
+        Action::Uninstall => uninstall().map(|()| ExitCode::SUCCESS),
+        Action::Status => status(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plist_runs_watch_with_the_chosen_config() {
+        let text = plist(Path::new("/opt/bin/daneel"), Some(Path::new("/Users/a&b/c.toml")), Path::new("/tmp/daneel.log"));
+        let args: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("<string>")).map(|l| l.trim_end_matches("</string>")).collect();
+        assert_eq!(args, [LABEL, "/opt/bin/daneel", "--config", "/Users/a&amp;b/c.toml", "watch", "Background", "/tmp/daneel.log", "/tmp/daneel.log"]);
+        assert!(text.contains("<key>KeepAlive</key>\n\t<true/>"));
+    }
+
+    #[test]
+    fn plist_is_well_formed() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("agent.plist");
+        fs::write(&file, plist(Path::new("/opt/bin/daneel"), Some(Path::new("/Users/a&b/<c>.toml")), Path::new("/tmp/daneel.log"))).unwrap();
+        let out = Command::new("/usr/bin/plutil").arg("-lint").arg(&file).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+}
