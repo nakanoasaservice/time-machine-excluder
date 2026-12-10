@@ -60,6 +60,8 @@ inputs.time-machine-excluder = {
 
 `settings` takes the keys described under [Configuration](#configuration) and becomes `~/.config/time-machine-excluder/config.toml`. The program checks the file while the configuration is being built, so a mistake in it stops the build rather than the agent. The agent is the one `time-machine-excluder service install` would set up (same label, same log), so `service status` and `doctor` work as usual; do not run `service install` yourself, and if you did so earlier, the module takes that agent over. When only `settings` change, the running agent takes up the new file by itself.
 
+Home Manager starts agents through a launcher of its own. With a recent Home Manager the module asks for one named after the program, so that macOS lists the agent as `time-machine-excluder` under Login Items; with an older one it is listed as `sh`.
+
 ## How a directory gets excluded
 
 A directory is a candidate when one of these holds:

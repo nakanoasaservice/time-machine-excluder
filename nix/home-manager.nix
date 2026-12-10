@@ -4,12 +4,21 @@ self:
 {
   config,
   lib,
+  options,
   pkgs,
   ...
 }:
 let
   cfg = config.services.time-machine-excluder;
   toml = pkgs.formats.toml { };
+
+  # Home Manager starts an agent through `/bin/sh -c`, so that it waits for
+  # the nix store to be mounted, and macOS then lists the agent as "sh" under
+  # Login Items. Newer versions can start it through a script named after the
+  # agent instead. That is asked for where it exists: the name is what tells
+  # the user what this agent is, and an agent started too early is started
+  # again by launchd (KeepAlive).
+  namedLauncher = (options.launchd.agents.type.getSubOptions [ ]) ? waitForNixStore;
 
   # Where the config is linked, and where the agent is told to read it. The
   # agent is given the path rather than left to its default: a named file
@@ -88,6 +97,7 @@ in
         StandardOutPath = log;
         StandardErrorPath = log;
       };
-    };
+    }
+    // lib.optionalAttrs namedLauncher { waitForNixStore = false; };
   };
 }
