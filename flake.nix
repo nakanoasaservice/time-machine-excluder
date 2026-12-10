@@ -24,6 +24,7 @@
           doCheck = false;
           meta = {
             description = "Keeps dependency and build directories out of Time Machine backups";
+            license = pkgs.lib.licenses.mit;
             mainProgram = "time-machine-excluder";
             platforms = pkgs.lib.platforms.darwin;
           };

@@ -10,8 +10,8 @@
 # the tag is honoured directly.
 #
 # This table started from asimov's data/sentinels.tsv
-# (https://github.com/AsimovMac/asimov, MIT License,
-# Copyright (c) Steve Grunwell and the Asimov contributors).
+# (https://github.com/AsimovMac/asimov), Copyright 2017-2026 Steve Grunwell,
+# used under the MIT License. Its permission notice is the one in LICENSE.
 
 # --- JavaScript / TypeScript -------------------------------------------------
 [[rule]]

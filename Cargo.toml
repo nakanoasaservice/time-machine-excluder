@@ -3,6 +3,7 @@ name = "time-machine-excluder"
 version = "0.1.0"
 edition = "2024"
 description = "Keeps dependency and build folders out of Time Machine backups: event-driven, stateless, git-aware"
+license = "MIT"
 publish = false
 
 [dependencies]

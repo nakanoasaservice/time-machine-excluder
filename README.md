@@ -143,6 +143,8 @@ cargo build --release
 
 The tests set real extended attributes in temporary directories and run the watcher against real FSEvents; they need macOS and `git`.
 
-## Credits
+## License
 
-The built-in rule table started from asimov's `sentinels.tsv` (MIT License, © Steve Grunwell and the Asimov contributors).
+[MIT](LICENSE).
+
+The built-in rule table started from asimov's `sentinels.tsv` (Copyright 2017-2026 Steve Grunwell, used under the same license).
