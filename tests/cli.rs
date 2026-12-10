@@ -524,6 +524,51 @@ fn watch_starts_over_with_a_changed_config() {
 }
 
 #[test]
+fn watch_follows_a_config_behind_a_symbolic_link() {
+    // What a dotfile manager or nix leaves in ~/.config: a link to a file kept elsewhere.
+    let s = Sandbox::new(PLAIN_DIRS);
+    s.file("app/package.json", "{}");
+    s.dir("app/node_modules");
+    let base = s.root.parent().unwrap();
+    let (store, link) = (base.join("store"), base.join("dot-config/config.toml"));
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let plain = fs::read_to_string(&s.config).unwrap();
+    let keeping = format!("{plain}keep = [{:?}]\n", s.root.join("app").to_str().unwrap());
+    let (first, second) = (store.join("first.toml"), store.join("second.toml"));
+    fs::write(&first, &plain).unwrap();
+    fs::write(&second, &keeping).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_time-machine-excluder"));
+    watch.arg("--config").arg(&link).arg("watch");
+    let agent = Agent::spawn(watch);
+    assert!(s.excluded("app/node_modules"));
+    let restarted = |agent: &Agent| {
+        agent.wait_for_log("the config has changed: starting over with it");
+        agent.wait_for_log("watching");
+    };
+
+    // The link is pointed at another file, the way nix activates a new generation.
+    let staged = link.with_extension("staged");
+    std::os::unix::fs::symlink(&second, &staged).unwrap();
+    fs::rename(&staged, &link).unwrap();
+    restarted(&agent);
+    assert!(!s.excluded("app/node_modules"));
+
+    // The file behind the link is edited where it is ...
+    fs::write(&second, &plain).unwrap();
+    restarted(&agent);
+    assert!(s.excluded("app/node_modules"));
+    // ... or replaced by an editor that writes a new file and moves it into place.
+    fs::write(store.join("draft"), &keeping).unwrap();
+    fs::rename(store.join("draft"), &second).unwrap();
+    restarted(&agent);
+    assert!(!s.excluded("app/node_modules"));
+    assert_eq!(agent.log().matches("starting over").count(), 3, "{}", agent.log());
+}
+
+#[test]
 fn watch_puts_a_directory_back_once_git_tracks_it() {
     let s = Sandbox::new("");
     s.file("svc/go.mod", "module svc\n");

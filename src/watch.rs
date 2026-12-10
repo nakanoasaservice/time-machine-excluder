@@ -219,22 +219,28 @@ fn triage(engine: &Engine, path: &Path, flags: u32) -> Option<Msg> {
 }
 
 /// Where a change to the config file at `path` shows up: in the directory the
-/// path names, and, if that is a symbolic link (dotfile managers like those),
-/// in the one that holds the file it leads to. Returns those directories, and
+/// path names, and, if a symbolic link is involved (dotfile managers like
+/// those), at the file it leads to. Returns those places to listen in, and
 /// what the file is called in them.
 fn config_whereabouts(path: &Path) -> (Vec<PathBuf>, Vec<OsString>) {
-    let (mut dirs, mut names) = (Vec::new(), Vec::new());
-    for spelling in [Some(path.to_path_buf()), std::fs::canonicalize(path).ok()].into_iter().flatten() {
-        if let (Some(dir), Some(name)) = (spelling.parent(), spelling.file_name()) {
-            if !dirs.iter().any(|known| known == dir) {
-                dirs.push(dir.to_path_buf());
-            }
-            if !names.iter().any(|known| known == name) {
-                names.push(name.to_os_string());
-            }
-        }
+    let (mut places, mut names) = (Vec::new(), Vec::new());
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        places.push(dir.to_path_buf());
+        names.push(name.to_os_string());
     }
-    (dirs, names)
+    // The file a link leads to is listened to by itself, not together with
+    // everything beside it: for a config managed with nix, "beside it" is
+    // the whole nix store.
+    if let Ok(real) = std::fs::canonicalize(path)
+        && real != path
+        && let Some(name) = real.file_name()
+    {
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_os_string());
+        }
+        places.push(real);
+    }
+    (places, names)
 }
 
 /// Has the config changed since `cfg` was read, into one the agent can run by?
@@ -733,9 +739,9 @@ pub fn run(mut engine: Engine, explicit: Option<&Path>, rescan_hours: u64, dry_r
     let skipped: Vec<PathBuf> = cfg.skip.iter().filter(|s| cfg.roots.iter().any(|r| s.starts_with(r))).take(MAX_EXCLUSION_PATHS).cloned().collect();
     start_stream(&cfg.roots, &skipped, move |path, flags| triage(engine, path, flags).map(Input::Fs), tx.clone())?;
     // The config file has a stream to itself: it need not lie below a root.
-    let (beside_config, config_names) = config_whereabouts(&cfg.path);
+    let (config_places, config_names) = config_whereabouts(&cfg.path);
     let is_config = move |path: &Path, _| path.file_name().is_some_and(|name| config_names.iter().any(|known| known == name)).then_some(Input::Config);
-    start_stream(&beside_config, &[], is_config, tx.clone())?;
+    start_stream(&config_places, &[], is_config, tx.clone())?;
     if dry_run {
         log("dry run: nothing will be changed");
     }
@@ -1116,7 +1122,8 @@ mod tests {
 
         assert_eq!(config_whereabouts(&plain), (vec![home.clone()], names(&["plain.toml"])));
         // A link can be pointed elsewhere, and the file behind it can be edited.
-        assert_eq!(config_whereabouts(&linked), (vec![home.clone(), dotfiles], names(&["config.toml", "tme.toml"])));
+        // Only that file is of interest there, not its neighbours.
+        assert_eq!(config_whereabouts(&linked), (vec![home.clone(), dotfiles.join("tme.toml")], names(&["config.toml", "tme.toml"])));
         // No file yet: this is where it would appear.
         assert_eq!(config_whereabouts(&home.join("later.toml")), (vec![home], names(&["later.toml"])));
     }
