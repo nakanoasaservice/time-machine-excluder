@@ -1,9 +1,13 @@
 name: CI
 
+# macOS runners can take a long time to come free, so a change that touches
+# nothing but documents does not wait for one.
 on:
   push:
     branches: [main, master]
+    paths-ignore: ["**.md", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "LICENSE"]
 
 permissions:
   contents: read
