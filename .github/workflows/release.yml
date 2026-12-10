@@ -147,17 +147,20 @@ jobs:
             commit -qam "time-machine-excluder $VERSION"
           try git push origin HEAD:main
 
-  # A release that fails has so far always failed on GitHub's side: no macOS
-  # runner came free, or an API answered 500. rerun.yml starts the job again,
-  # three times at most; nothing it does is done twice. A job no runner took
-  # ends as cancelled, not failed, though nobody cancelled the run: hence the
-  # condition.
+  # A release that fails has so far always failed on GitHub's side: an API
+  # answered 500, or no macOS runner came free. rerun.yml starts the job
+  # again; nothing it does is done twice. A job no runner took in fifteen
+  # minutes has cost nothing, so it gets more attempts than one that failed.
+  # Its result is none of the four that mean somebody decided (GitHub says
+  # `abandoned`). A run that was cancelled is left alone.
   retry:
     needs: release
     if: >-
-      !cancelled() &&
-      (needs.release.result == 'failure' || needs.release.result == 'cancelled') &&
-      fromJSON(github.run_attempt) < 4
+      always() && (
+        (needs.release.result == 'failure' && fromJSON(github.run_attempt) < 3) ||
+        (!contains(fromJSON('["success", "failure", "cancelled", "skipped"]'), needs.release.result) &&
+         fromJSON(github.run_attempt) < 10)
+      )
     runs-on: ubuntu-slim
     permissions:
       actions: write

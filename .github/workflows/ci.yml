@@ -81,24 +81,21 @@ jobs:
           echo "changes: $CHANGES, test: $TEST"
           [ "$CHANGES" = success ] && { [ "$TEST" = success ] || [ "$TEST" = skipped ]; }
 
-  # When no macOS runner comes free, the job ends as cancelled without having
-  # run, though nobody cancelled the run. That is GitHub's trouble, not the
+  # When no macOS runner comes free in fifteen minutes, the job ends without
+  # having run. Its result is then none of the four that mean somebody
+  # decided (GitHub says `abandoned`). That is GitHub's trouble, not the
   # change's: rerun.yml starts the job again.
   retry:
     needs: test
     if: >-
-      !cancelled() && needs.test.result == 'cancelled' &&
-      fromJSON(github.run_attempt) < 4
+      always() &&
+      !contains(fromJSON('["success", "failure", "cancelled", "skipped"]'), needs.test.result) &&
+      fromJSON(github.run_attempt) < 10
     runs-on: ubuntu-slim
     permissions:
       actions: write
-      checks: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          job=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name == "test") | .id')
-          if gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q 'not acquired by Runner'; then
-            gh workflow run rerun.yml -f run_id="$GITHUB_RUN_ID"
-          fi
+        run: gh workflow run rerun.yml -f run_id="$GITHUB_RUN_ID"
