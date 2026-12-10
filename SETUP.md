@@ -28,7 +28,8 @@ sw_vers -productName                      # must say macOS
 command -v time-machine-excluder || ls ~/.local/bin/time-machine-excluder 2>/dev/null    # already installed?
 command -v brew || ls /opt/homebrew/bin/brew /usr/local/bin/brew 2>/dev/null
 command -v darwin-rebuild home-manager
-xcode-select -p 2>/dev/null || ls /opt/homebrew/bin/git /usr/local/bin/git 2>/dev/null   # is there a git?
+ls /Library/Developer/CommandLineTools/usr/bin/git /Applications/Xcode.app/Contents/Developer/usr/bin/git \
+  /opt/homebrew/bin/git /usr/local/bin/git 2>/dev/null     # is there a git?
 launchctl print gui/$(id -u)/time-machine-excluder.agent >/dev/null 2>&1 && echo "the agent is set up"
 cat ~/.config/time-machine-excluder/config.toml 2>/dev/null    # an existing config?
 printenv TIME_MACHINE_EXCLUDER_CONFIG
@@ -38,13 +39,13 @@ A line that prints nothing means "not there". The agent has the label `time-mach
 
 Two things to settle before going on:
 
-- **No git** (the fifth line printed nothing): the program asks git which directories hold tracked files, and without git it excludes nothing inside repositories. Tell the user and let them install Apple's developer tools (`xcode-select --install` opens a dialog they have to answer). Do not run `git` to find out whether it is there: on a Mac without those tools, that alone opens the dialog.
+- **No git** (the `ls` for git printed nothing): the program asks git which directories hold tracked files, and without git it excludes nothing inside repositories. Stop here, before installing anything. Ask the user to run `xcode-select --install` and answer the dialog it opens (Apple's developer tools; you cannot do that for them), and carry on once the `ls` prints a path. If they would rather not, stop: there is nothing useful to set up. Do not run `git` to find out whether it is there: on a Mac without those tools, that alone opens the dialog.
 - **`TIME_MACHINE_EXCLUDER_CONFIG` is set:** the command line would read that file while the background agent reads the default one. Tell the user and ask which they want before going on.
 
 Then take the first case that applies:
 
 1. **The Mac's configuration uses Home Manager** (`home-manager` exists, or `darwin-rebuild` exists and the user's nix configuration mentions `home-manager`; where to look is in that section): go to [With Home Manager](#with-home-manager) instead of steps 2 to 5, whatever else is installed.
-2. **Installed and the agent set up:** run `time-machine-excluder service status`, and `time-machine-excluder doctor` if the config names `roots` (without them `doctor` looks into Desktop, Documents and Downloads, and macOS may put up a dialog for your terminal). If they are fine, there is nothing to install: report what you found (step 7) and stop. A config without `roots` covers the whole home directory, which works; mention that step 3 would narrow it, and change nothing unless asked.
+2. **Installed and the agent set up:** run `time-machine-excluder service status`. Run `time-machine-excluder doctor` as well if the config's `roots` name project folders; if there are no `roots`, or they are the home directory itself (`"~"`), `doctor` looks into Desktop, Documents and Downloads and macOS may put up a dialog for your terminal, so leave it out. If what you ran is fine, there is nothing to install: report what you found (step 7) and stop. A setup that covers the whole home directory works; mention that step 3 would narrow it, and change nothing unless asked.
 3. **Installed, no agent:** skip step 2.
 4. **Anything else:** step 2.
 
@@ -92,7 +93,7 @@ Each line is a folder directly under the home directory and the number of reposi
 
 - Take the folders that hold the user's own projects (`code`, `src`, `dev`, `work`, `ghq`, `Developer`, …). A folder that is itself a repository can be a root.
 - Leave out what is a tool rather than a project: hidden folders such as `.config` or `.oh-my-zsh`, and SDKs or package managers living in the home directory (`go`, `flutter`, `miniconda3`, …). A line reading `.git` means the home directory itself is a repository: ignore it.
-- If step 1 showed a config with `roots`, that is the user's earlier choice: start from it.
+- If step 1 showed a config whose `roots` name project folders, that is the user's earlier choice: start from it. `roots = ["~"]` is the whole home directory again: treat it like no `roots`, and never dry-run `~` itself.
 - Do not change the command to look inside Desktop, Documents or Downloads: that is what puts dialogs on the screen. The question below covers them.
 - If you are unsure about a folder, or the command found nothing, do not guess and do not fall back to the whole home directory: put it to the user in the question.
 
@@ -131,6 +132,8 @@ printf 'roots = ["~/code", "~/work"]\n' > ~/.config/time-machine-excluder/config
 ```
 
 If there is one, do not run that `printf`: it would replace the file. Edit its `roots` line and leave the rest as it is.
+
+If that edit takes folders out (a config that covered the whole home directory, say, and may have been in use), look before you make it: `time-machine-excluder list --mine` shows what the program has excluded under the old `roots`. Anything outside the new folders stays excluded afterwards but drops out of sight of `list` and `undo --all`, so tell the user what is there and undo it (`time-machine-excluder undo <dir>`) unless they want it left. With the whole home directory as root, `list` reads Desktop, Documents and Downloads: say beforehand that macOS may ask on behalf of the terminal.
 
 ```sh
 time-machine-excluder scan                    # exit status 0; the summary says "0 failed"

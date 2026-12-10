@@ -18,13 +18,17 @@ In short, for someone at the keyboard, with Homebrew and projects in `~/code`:
 
 ```sh
 brew install nakanoasaservice/tap/time-machine-excluder
+time-machine-excluder scan --dry-run ~/code   # show what would be excluded there; changes nothing
+```
 
-# Say where your projects live. (Without this the whole home directory is covered.)
-mkdir -p ~/.config/time-machine-excluder
-echo 'roots = ["~/code"]' > ~/.config/time-machine-excluder/config.toml
+If that looks right, say where your projects live in `~/.config/time-machine-excluder/config.toml` (a new file, or the `roots` line of the one you have; without it the whole home directory is covered):
 
-time-machine-excluder scan --dry-run          # show what would be excluded; changes nothing
-time-machine-excluder scan                    # exclude it
+```toml
+roots = ["~/code"]
+```
+
+```sh
+time-machine-excluder scan                    # exclude what the dry run showed
 brew services start time-machine-excluder     # keep doing it automatically from now on
 ```
 
