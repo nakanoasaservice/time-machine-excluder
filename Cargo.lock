@@ -170,25 +170,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "daneel"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "dispatch2",
- "globset",
- "ignore",
- "libc",
- "objc2-core-foundation",
- "objc2-core-services",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "xattr",
-]
-
-[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -509,6 +490,25 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "time-machine-excluder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dispatch2",
+ "globset",
+ "ignore",
+ "libc",
+ "objc2-core-foundation",
+ "objc2-core-services",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "xattr",
 ]
 
 [[package]]

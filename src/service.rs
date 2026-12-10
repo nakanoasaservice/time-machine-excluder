@@ -1,4 +1,4 @@
-//! The background agent: a per-user LaunchAgent that runs `daneel watch`.
+//! The background agent: a per-user LaunchAgent that runs `time-machine-excluder watch`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
@@ -8,7 +8,7 @@ use std::{env, fs, thread};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 
-pub const LABEL: &str = "daneel.agent";
+pub const LABEL: &str = "time-machine-excluder.agent";
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -29,7 +29,7 @@ pub fn plist_path() -> Result<PathBuf> {
 }
 
 pub fn log_path() -> Result<PathBuf> {
-    Ok(home()?.join("Library/Logs/daneel.log"))
+    Ok(home()?.join("Library/Logs/time-machine-excluder.log"))
 }
 
 fn domain() -> String {
@@ -146,7 +146,7 @@ fn install(config: Option<&Path>) -> Result<()> {
     if cfg.roots.is_empty() {
         bail!("none of the configured roots exist");
     }
-    let program = env::current_exe().and_then(fs::canonicalize).context("cannot locate the daneel binary")?;
+    let program = env::current_exe().and_then(fs::canonicalize).context("cannot locate the time-machine-excluder binary")?;
     let config = config.map(fs::canonicalize).transpose().context("cannot resolve the config path")?;
     let (plist_path, log) = (plist_path()?, log_path()?);
     for dir in [plist_path.parent(), log.parent()].into_iter().flatten() {
@@ -171,20 +171,22 @@ fn install(config: Option<&Path>) -> Result<()> {
         let said = String::from_utf8_lossy(&out.stderr);
         let said = said.lines().next().unwrap_or("").trim();
         if replacing {
-            bail!("launchctl bootstrap failed: {said}\nThe previous agent has been stopped, so none is running now. Run `daneel service install` again.");
+            bail!(
+                "launchctl bootstrap failed: {said}\nThe previous agent has been stopped, so none is running now. Run `time-machine-excluder service install` again."
+            );
         }
         bail!("launchctl bootstrap failed: {said}");
     }
     println!("Agent installed and started.\n  program  {}\n  launchd  {}\n  log      {}", program.display(), plist_path.display(), log.display());
     if program.components().any(|c| c.as_os_str() == "target") {
         println!(
-            "\nNote: this is a build-directory binary. The agent breaks if it moves; install daneel somewhere permanent and run `daneel service install` again."
+            "\nNote: this is a build-directory binary. The agent breaks if it moves; install time-machine-excluder somewhere permanent and run `time-machine-excluder service install` again."
         );
     }
     let gates: Vec<String> = cfg.permission_gates().iter().map(|gate| cfg.display(gate)).collect();
     if !gates.is_empty() {
         println!(
-            "\nmacOS may now ask whether \"daneel\" may access {}. Allow what holds projects of yours.\nEverything else is watched while those dialogs are open. Roots that leave such folders out (or `skip`) avoid the\ndialogs altogether.",
+            "\nmacOS may now ask whether \"time-machine-excluder\" may access {}. Allow what holds projects of yours.\nEverything else is watched while those dialogs are open. Roots that leave such folders out (or `skip`) avoid the\ndialogs altogether.",
             gates.join(", ")
         );
     }
@@ -197,7 +199,7 @@ fn uninstall() -> Result<()> {
         unload()?;
     }
     match fs::remove_file(&plist_path) {
-        Ok(()) => println!("Agent stopped and removed. Existing exclusions stay in place; `daneel undo --all` removes them."),
+        Ok(()) => println!("Agent stopped and removed. Existing exclusions stay in place; `time-machine-excluder undo --all` removes them."),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("The agent was not installed."),
         Err(e) => return Err(e).with_context(|| format!("cannot remove {}", plist_path.display())),
     }
@@ -207,11 +209,11 @@ fn uninstall() -> Result<()> {
 fn status() -> Result<ExitCode> {
     let (plist_path, log) = (plist_path()?, log_path()?);
     if !plist_path.exists() {
-        println!("The agent is not installed. `daneel service install` sets it up.");
+        println!("The agent is not installed. `time-machine-excluder service install` sets it up.");
         return Ok(ExitCode::FAILURE);
     }
     let Some(info) = loaded() else {
-        println!("The agent is installed ({}) but launchd has not loaded it. Run `daneel service install` again.", plist_path.display());
+        println!("The agent is installed ({}) but launchd has not loaded it. Run `time-machine-excluder service install` again.", plist_path.display());
         return Ok(ExitCode::FAILURE);
     };
     let field = |key: &str| info.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
@@ -244,15 +246,27 @@ mod tests {
 
     #[test]
     fn plist_runs_watch_with_the_chosen_config() {
-        let text = plist(Path::new("/opt/bin/daneel"), Some(Path::new("/Users/a&b/c.toml")), Path::new("/tmp/daneel.log"));
+        let text = plist(Path::new("/opt/bin/time-machine-excluder"), Some(Path::new("/Users/a&b/c.toml")), Path::new("/tmp/time-machine-excluder.log"));
         let args: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("<string>")).map(|l| l.trim_end_matches("</string>")).collect();
-        assert_eq!(args, [LABEL, "/opt/bin/daneel", "--config", "/Users/a&amp;b/c.toml", "watch", "Background", "/tmp/daneel.log", "/tmp/daneel.log"]);
+        assert_eq!(
+            args,
+            [
+                LABEL,
+                "/opt/bin/time-machine-excluder",
+                "--config",
+                "/Users/a&amp;b/c.toml",
+                "watch",
+                "Background",
+                "/tmp/time-machine-excluder.log",
+                "/tmp/time-machine-excluder.log"
+            ]
+        );
         assert!(text.contains("<key>KeepAlive</key>\n\t<true/>"));
     }
 
     #[test]
     fn the_config_an_agent_uses_can_be_read_back() {
-        let (exe, log) = (Path::new("/opt/bin/daneel"), Path::new("/tmp/daneel.log"));
+        let (exe, log) = (Path::new("/opt/bin/time-machine-excluder"), Path::new("/tmp/time-machine-excluder.log"));
         assert_eq!(config_in_plist(&plist(exe, Some(Path::new("/Users/a&b/<c>.toml")), log)), Some(PathBuf::from("/Users/a&b/<c>.toml")));
         assert_eq!(config_in_plist(&plist(exe, None, log)), None, "the default configuration");
         assert_eq!(config_in_plist("not a plist"), None);
@@ -262,7 +276,11 @@ mod tests {
     fn plist_is_well_formed() {
         let t = tempfile::tempdir().unwrap();
         let file = t.path().join("agent.plist");
-        fs::write(&file, plist(Path::new("/opt/bin/daneel"), Some(Path::new("/Users/a&b/<c>.toml")), Path::new("/tmp/daneel.log"))).unwrap();
+        fs::write(
+            &file,
+            plist(Path::new("/opt/bin/time-machine-excluder"), Some(Path::new("/Users/a&b/<c>.toml")), Path::new("/tmp/time-machine-excluder.log")),
+        )
+        .unwrap();
         let out = Command::new("/usr/bin/plutil").arg("-lint").arg(&file).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }

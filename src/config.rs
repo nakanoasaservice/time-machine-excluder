@@ -1,4 +1,4 @@
-//! Configuration: `~/.config/daneel/config.toml`. Every key is optional.
+//! Configuration: `~/.config/time-machine-excluder/config.toml`. Every key is optional.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -125,10 +125,10 @@ fn without_nested(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
 impl Config {
     pub fn default_path(home: &Path) -> PathBuf {
         let base = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
-        base.join("daneel/config.toml")
+        base.join("time-machine-excluder/config.toml")
     }
 
-    /// `explicit` (from `--config` or `DANEEL_CONFIG`) must exist; the default
+    /// `explicit` (from `--config` or `TIME_MACHINE_EXCLUDER_CONFIG`) must exist; the default
     /// location may be absent, in which case the defaults apply.
     pub fn load(explicit: Option<&Path>) -> Result<Config> {
         let home = env::home_dir().context("cannot determine the home directory")?;
@@ -224,7 +224,7 @@ impl Config {
     }
 
     /// Directories whose first read can block on a macOS permission dialog when
-    /// daneel runs in the background: Desktop, Documents and Downloads inside a
+    /// time-machine-excluder runs in the background: Desktop, Documents and Downloads inside a
     /// root, a root inside one of those, and roots on other volumes.
     pub fn permission_gates(&self) -> Vec<PathBuf> {
         let prompted: Vec<PathBuf> = PROMPTED.iter().map(|p| self.home.join(p)).collect();

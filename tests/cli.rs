@@ -35,7 +35,7 @@ impl Sandbox {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_daneel"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_time-machine-excluder"));
         cmd.arg("--config").arg(&self.config).args(args);
         cmd
     }
@@ -46,7 +46,7 @@ impl Sandbox {
 
     fn stdout(&self, args: &[&str]) -> String {
         let out = self.run(args);
-        assert!(out.status.success(), "daneel {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "time-machine-excluder {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     }
 
@@ -117,7 +117,7 @@ fn scan_why_list_undo_round_trip() {
     // why
     let why = s.json(&["why", s.root.join("web/node_modules").to_str().unwrap(), "--json"]);
     assert_eq!(why["excluded"], true);
-    assert_eq!(why["excluded_by"], "daneel (rule:javascript/node_modules)");
+    assert_eq!(why["excluded_by"], "time-machine-excluder (rule:javascript/node_modules)");
     let inner = s.json(&["why", s.root.join("web/node_modules/left-pad").to_str().unwrap(), "--json"]);
     assert_eq!(inner["excluded"], false);
     assert!(inner["covered_by"].as_str().unwrap().ends_with("web/node_modules"));
@@ -139,7 +139,7 @@ fn scan_why_list_undo_round_trip() {
     s.stdout(&["exclude", s.root.join("web/node_modules").to_str().unwrap()]);
     assert!(s.excluded("web/node_modules"));
 
-    // undo --all removes everything daneel set.
+    // undo --all removes everything time-machine-excluder set.
     s.stdout(&["exclude", s.root.join("notes").to_str().unwrap()]);
     let out = s.stdout(&["undo", "--all"]);
     assert!(out.contains("3 exclusions"), "{out}");
@@ -159,7 +159,7 @@ fn exclusions_set_by_others_are_respected_and_never_undone() {
     assert_eq!(s.json(&["list", "--mine", "--json"]).as_array().unwrap().len(), 0);
     assert_eq!(s.json(&["list", "--json"]).as_array().unwrap().len(), 1);
     s.stdout(&["undo", "--all"]);
-    assert!(is_excluded(&target), "undo --all only touches daneel's own exclusions");
+    assert!(is_excluded(&target), "undo --all only touches time-machine-excluder's own exclusions");
 }
 
 #[test]
@@ -383,7 +383,7 @@ fn watch_excludes_directories_as_they_appear() {
     s.file("py/.mypy_cache/CACHEDIR.TAG", TAG);
     agent.eventually("tagged cache is excluded", || s.excluded("py/.mypy_cache"));
 
-    // 5. rm -rf && reinstall: the fresh directory has no attribute until daneel sees it.
+    // 5. rm -rf && reinstall: the fresh directory has no attribute until time-machine-excluder sees it.
     fs::remove_dir_all(s.root.join("web/node_modules")).unwrap();
     s.dir("web/node_modules");
     agent.eventually("recreated node_modules is excluded again", || s.excluded("web/node_modules"));

@@ -101,7 +101,7 @@ impl RuleSet {
             set.by_dir.entry(def.dir.clone()).or_default().push(Rule { id, sentinels });
         }
         if let Some(unknown) = disable.iter().find(|d| !seen_ids.contains(d.as_str())) {
-            bail!("[rules] disable: no rule has the id {unknown:?} (run `daneel rules` to list ids)");
+            bail!("[rules] disable: no rule has the id {unknown:?} (run `time-machine-excluder rules` to list ids)");
         }
         Ok(set)
     }

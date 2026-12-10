@@ -22,7 +22,7 @@ pub enum Reason {
     CacheDirTag,
     /// Listed under `[caches]` in the config.
     CachePath,
-    /// The user ran `daneel exclude <path>`.
+    /// The user ran `time-machine-excluder exclude <path>`.
     Manual,
 }
 
@@ -37,9 +37,9 @@ impl Reason {
         }
     }
 
-    /// Does a stored [`label`](Self::label) stand for a conclusion daneel
+    /// Does a stored [`label`](Self::label) stand for a conclusion time-machine-excluder
     /// drew itself (a rule, a cache tag) rather than something the user named
-    /// (`daneel exclude`, `[caches]`)? Labels this version does not know count
+    /// (`time-machine-excluder exclude`, `[caches]`)? Labels this version does not know count
     /// as the user's.
     pub fn was_inferred(label: &str) -> bool {
         label.starts_with("rule:") || label.starts_with("marker:")
@@ -69,7 +69,7 @@ pub enum KeepWhy {
 impl KeepWhy {
     pub fn describe(&self) -> String {
         match self {
-            KeepWhy::Marker => "marked to keep by `daneel undo` (`daneel exclude` drops the mark)".into(),
+            KeepWhy::Marker => "marked to keep by `time-machine-excluder undo` (`time-machine-excluder exclude` drops the mark)".into(),
             KeepWhy::Pattern => "matches a keep pattern in the config".into(),
             KeepWhy::OutsideRepo => "not inside a git repository (`repos_only = false` in the config lifts this)".into(),
             KeepWhy::Tracked => "contains files tracked by git".into(),
@@ -86,7 +86,7 @@ impl KeepWhy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Not a dependency or cache directory as far as daneel can tell.
+    /// Not a dependency or cache directory as far as time-machine-excluder can tell.
     NoMatch,
     /// Lies inside a directory that is already excluded.
     Covered(PathBuf),
@@ -101,7 +101,7 @@ pub enum Verdict {
     Exclude {
         reason: Reason,
     },
-    /// daneel excluded it, and would not today: it has come to hold files git
+    /// time-machine-excluder excluded it, and would not today: it has come to hold files git
     /// tracks. The exclusion is lifted. `was` is the provenance recorded then.
     Lift {
         was: String,
@@ -198,8 +198,8 @@ impl Engine {
         }
     }
 
-    /// Is the exclusion on `dir`, recorded by daneel as `managed`, one that git
-    /// can overrule? Only what daneel inferred is: a directory the user named,
+    /// Is the exclusion on `dir`, recorded by time-machine-excluder as `managed`, one that git
+    /// can overrule? Only what time-machine-excluder inferred is: a directory the user named,
     /// on the command line or under `[caches]`, stays excluded whatever it holds.
     pub fn reviewable(&self, dir: &Path, managed: &str) -> bool {
         self.cfg.keep_tracked && Reason::was_inferred(managed) && !self.cfg.is_cache_path(dir)
@@ -302,7 +302,7 @@ impl Engine {
             Verdict::Covered(by) => rec(Action::Covered, None, Some(format!("inside {}, which is already excluded", self.cfg.display(&by)))),
             Verdict::AlreadyExcluded { managed, reason } => {
                 let detail = match &managed {
-                    Some(_) => "set by daneel",
+                    Some(_) => "set by time-machine-excluder",
                     None => "set by something else",
                 };
                 rec(Action::AlreadyExcluded, managed.or(reason.map(|r| r.label())), Some(detail.into()))
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(e.verdict(&home.join("x/.ruff_cache"), true), Verdict::Exclude { reason: Reason::CacheDirTag });
     }
 
-    /// Mark `dir` the way an earlier run of daneel would have, without going
+    /// Mark `dir` the way an earlier run of time-machine-excluder would have, without going
     /// through the API (see the `exclusion` module on why tests avoid that).
     fn excluded_earlier(dir: &Path, label: &str) {
         xattr::set(dir, exclusion::TM_XATTR, b"com.apple.backupd").unwrap();
@@ -463,8 +463,8 @@ mod tests {
         assert_eq!(e.verdict_unreviewed(&vendor, true), Verdict::AlreadyExcluded { managed: Some(label.clone()), reason: e.classify(&vendor) });
         assert_eq!(e.overruled(std::slice::from_ref(&vendor)), std::slice::from_ref(&vendor));
         assert_eq!(e.released(&[vendor.clone(), home.join("not-a-repo/vendor")]), Vec::<PathBuf>::new());
-        // What the user excluded by name, and what daneel did not exclude, is not daneel's to undo.
-        for (dir, why) in [(&dist, "`daneel exclude`"), (&tmp, "[caches]"), (&build, "set by something else")] {
+        // What the user excluded by name, and what time-machine-excluder did not exclude, is not time-machine-excluder's to undo.
+        for (dir, why) in [(&dist, "`time-machine-excluder exclude`"), (&tmp, "[caches]"), (&build, "set by something else")] {
             assert!(matches!(e.verdict(dir, true), Verdict::AlreadyExcluded { .. }), "{why}");
         }
         // With the gate off, tracked files are no reason to keep anything.

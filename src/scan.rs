@@ -173,12 +173,12 @@ fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool
                 let verdict = engine.verdict_unreviewed(path, false);
                 let next = match &verdict {
                     Verdict::NoMatch => return Continue,
-                    // Someone else excluded a directory daneel has no opinion on: prune quietly.
+                    // Someone else excluded a directory time-machine-excluder has no opinion on: prune quietly.
                     Verdict::AlreadyExcluded { managed: None, reason: None } => {
                         covered.lock().unwrap().push(path.to_path_buf());
                         return Skip;
                     }
-                    // Excluded on daneel's own judgement: git is asked about
+                    // Excluded on time-machine-excluder's own judgement: git is asked about
                     // all of these together once the walk is over.
                     Verdict::AlreadyExcluded { managed: Some(was), .. } if engine.reviewable(path, was) => {
                         reviewable.lock().unwrap().push(path.to_path_buf());
@@ -231,7 +231,7 @@ fn pass(engine: &Engine, roots: &[PathBuf], defer: &[PathBuf], with_caches: bool
 #[derive(Debug, Serialize)]
 pub struct Listed {
     pub path: PathBuf,
-    /// Provenance recorded by daneel, if daneel set the exclusion.
+    /// Provenance recorded by time-machine-excluder, if time-machine-excluder set the exclusion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed: Option<String>,
     /// What the current rules say about the directory.
@@ -241,7 +241,7 @@ pub struct Listed {
     pub bytes: Option<u64>,
 }
 
-/// What daneel has left behind on the filesystem.
+/// What time-machine-excluder has left behind on the filesystem.
 pub struct Footprint {
     /// Outermost excluded directories (whoever excluded them).
     pub excluded: Vec<Listed>,

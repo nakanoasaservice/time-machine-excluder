@@ -1,5 +1,5 @@
 {
-  description = "daneel: keeps dependency and build directories out of Time Machine backups";
+  description = "time-machine-excluder: keeps dependency and build directories out of Time Machine backups";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -15,7 +15,7 @@
     {
       packages = forAllSystems (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
-          pname = "daneel";
+          pname = "time-machine-excluder";
           version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
@@ -24,7 +24,7 @@
           doCheck = false;
           meta = {
             description = "Keeps dependency and build directories out of Time Machine backups";
-            mainProgram = "daneel";
+            mainProgram = "time-machine-excluder";
             platforms = pkgs.lib.platforms.darwin;
           };
         };

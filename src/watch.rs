@@ -7,7 +7,7 @@
 //! change a verdict get any further.
 //!
 //! Most of those are directories appearing. The other kind is a repository's
-//! index being replaced: what git tracks may have changed. A directory daneel
+//! index being replaced: what git tracks may have changed. A directory time-machine-excluder
 //! excluded earlier may hold tracked files now (see [`Verdict::Lift`]), and one
 //! it kept for its tracked files may hold none any more.
 //!
@@ -158,7 +158,7 @@ impl Dropped {
 }
 
 /// A repository whose index changed, waiting for git to be asked again about
-/// what daneel excluded in it, or kept for the tracked files in it.
+/// what time-machine-excluder excluded in it, or kept for the tracked files in it.
 struct Review {
     first: Instant,
     due: Instant,
@@ -252,7 +252,7 @@ fn start_stream(engine: &'static Engine, tx: Sender<Input>) -> Result<FSEventStr
             bail!("FSEventStreamCreate failed");
         }
         FSEventStreamSetExclusionPaths(stream, skipped.as_opaque());
-        let queue = DispatchQueue::new("daneel.fsevents", DispatchQueueAttr::SERIAL);
+        let queue = DispatchQueue::new("time-machine-excluder.fsevents", DispatchQueueAttr::SERIAL);
         FSEventStreamSetDispatchQueue(stream, Some(&queue));
         std::mem::forget(queue); // lives as long as the process
         if !FSEventStreamStart(stream) {
@@ -384,7 +384,7 @@ impl Watcher {
         }
         if refused {
             log(format!(
-                "macOS does not let daneel read {}, so nothing in there is handled (allow it under System Settings > Privacy & Security > Files and Folders and run `daneel service install` again, or add it to `skip`)",
+                "macOS does not let time-machine-excluder read {}, so nothing in there is handled (allow it under System Settings > Privacy & Security > Files and Folders and run `time-machine-excluder service install` again, or add it to `skip`)",
                 cfg.display(&gate)
             ));
         } else {
@@ -492,7 +492,7 @@ impl Watcher {
         let engine = self.engine;
         let within = |dirs: &HashSet<PathBuf>| -> Vec<PathBuf> { dirs.iter().filter(|dir| dir.starts_with(work_tree)).cloned().collect() };
 
-        // Excluded by daneel, and holding tracked files now: back into the backup.
+        // Excluded by time-machine-excluder, and holding tracked files now: back into the backup.
         let mut excluded = within(&self.covered);
         excluded.retain(|dir| exclusion::managed_by(dir).is_some_and(|was| engine.reviewable(dir, &was)));
         for dir in engine.overruled(&excluded) {

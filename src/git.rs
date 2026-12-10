@@ -3,7 +3,7 @@
 //! A sentinel only says "this looks like a dependency folder". Plenty of repos
 //! commit `vendor/`, `dist/` or `bin/` on purpose, and those must stay in the
 //! backup. The index is asked before a directory is excluded for the first
-//! time, and again for the exclusions daneel has made whenever the index has
+//! time, and again for the exclusions time-machine-excluder has made whenever the index has
 //! changed: a directory that comes to hold tracked files later goes back into
 //! the backup.
 //!

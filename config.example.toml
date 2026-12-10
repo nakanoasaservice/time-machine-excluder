@@ -1,4 +1,4 @@
-# daneel configuration. Copy to ~/.config/daneel/config.toml.
+# time-machine-excluder configuration. Copy to ~/.config/time-machine-excluder/config.toml.
 # Every key is optional; the values shown are the defaults unless noted.
 
 # Directories to scan and watch. Paths may start with ~/.
@@ -24,7 +24,7 @@ repos_only = true
 # back into the backup when it comes to contain them later.
 keep_tracked = true
 
-# Path to git, if it is not found automatically (see `daneel doctor`).
+# Path to git, if it is not found automatically (see `time-machine-excluder doctor`).
 # git = "/opt/homebrew/bin/git"
 
 [caches]
@@ -36,7 +36,7 @@ builtin = false
 paths = []
 
 [rules]
-# Turn built-in rules off by id (`daneel rules` lists them).
+# Turn built-in rules off by id (`time-machine-excluder rules` lists them).
 disable = []
 # disable = ["ruby/vendor", "python/dist"]
 

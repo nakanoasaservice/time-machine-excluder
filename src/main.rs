@@ -1,4 +1,4 @@
-//! daneel keeps dependency and build directories out of Time Machine backups.
+//! time-machine-excluder keeps dependency and build directories out of Time Machine backups.
 
 mod config;
 mod doctor;
@@ -22,10 +22,10 @@ use engine::{Action, Engine, Reason, Record, Verdict};
 use git::{Git, Tracking};
 
 #[derive(Parser)]
-#[command(name = "daneel", version, about = "Keeps dependency and build directories out of Time Machine backups")]
+#[command(name = "time-machine-excluder", version, about = "Keeps dependency and build directories out of Time Machine backups")]
 struct Cli {
-    /// Read this config file instead of ~/.config/daneel/config.toml
-    #[arg(long, global = true, env = "DANEEL_CONFIG", value_name = "FILE")]
+    /// Read this config file instead of ~/.config/time-machine-excluder/config.toml
+    #[arg(long, global = true, env = "TIME_MACHINE_EXCLUDER_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Cmd,
@@ -55,7 +55,7 @@ enum Cmd {
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
-    /// Explain what daneel makes of one directory
+    /// Explain what time-machine-excluder makes of one directory
     Why {
         path: PathBuf,
         #[arg(long)]
@@ -63,7 +63,7 @@ enum Cmd {
     },
     /// List the directories that are excluded from Time Machine
     List {
-        /// Only exclusions set by daneel
+        /// Only exclusions set by time-machine-excluder
         #[arg(long)]
         mine: bool,
         /// Measure how much disk space each one holds
@@ -81,7 +81,7 @@ enum Cmd {
     Undo {
         #[arg(required_unless_present = "all")]
         paths: Vec<PathBuf>,
-        /// Remove every exclusion and keep mark daneel has set
+        /// Remove every exclusion and keep mark time-machine-excluder has set
         #[arg(long, conflicts_with = "paths")]
         all: bool,
         #[arg(short = 'n', long)]
@@ -94,7 +94,7 @@ enum Cmd {
         #[command(subcommand)]
         action: service::Action,
     },
-    /// Check that everything daneel depends on is working
+    /// Check that everything time-machine-excluder depends on is working
     Doctor,
 }
 
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("daneel: {err:#}");
+            eprintln!("time-machine-excluder: {err:#}");
             ExitCode::from(2)
         }
     }
@@ -135,7 +135,7 @@ fn directory_arg(path: &Path) -> Result<PathBuf> {
 
 fn warn_roots(cfg: &Config) {
     for missing in &cfg.missing_roots {
-        eprintln!("daneel: root {} does not exist, skipping it", cfg.display(missing));
+        eprintln!("time-machine-excluder: root {} does not exist, skipping it", cfg.display(missing));
     }
 }
 
@@ -150,7 +150,7 @@ fn print_unreadable(cfg: &Config, unreadable: &[PathBuf]) {
     if unreadable.len() > 8 {
         eprintln!("  ... and {} more", unreadable.len() - 8);
     }
-    eprintln!("Run `daneel doctor` for how to grant access.");
+    eprintln!("Run `time-machine-excluder doctor` for how to grant access.");
 }
 
 fn print_record(cfg: &Config, rec: &Record) {
@@ -244,7 +244,7 @@ fn cmd_why(engine: &Engine, path: &Path, json: bool) -> Result<ExitCode> {
     let covered_by = exclusion::excluded_ancestor(&path).map(Path::to_path_buf);
     let reason = engine.classify(&path);
     let keep = if exclusion::has_keep_marker(&path) {
-        Some("marked to keep by `daneel undo`".to_string())
+        Some("marked to keep by `time-machine-excluder undo`".to_string())
     } else if cfg.keeps_deep(&path) {
         Some("matches a keep pattern in the config".to_string())
     } else {
@@ -264,15 +264,16 @@ fn cmd_why(engine: &Engine, path: &Path, json: bool) -> Result<ExitCode> {
         Verdict::Covered(by) => format!("nothing to do: {} above it is excluded, and that covers everything inside", cfg.display(&by)),
         Verdict::AlreadyExcluded { .. } => "nothing to do: already excluded".to_string(),
         Verdict::Kept { why, .. } => format!("kept in the backup: {}", why.describe()),
-        Verdict::Exclude { .. } => "will be excluded by the next `daneel scan` (or right away by `daneel watch`)".to_string(),
+        Verdict::Exclude { .. } => "will be excluded by the next `time-machine-excluder scan` (or right away by `time-machine-excluder watch`)".to_string(),
         Verdict::Lift { .. } => {
-            "will be put back into the backup by the next `daneel scan` (or within seconds by `daneel watch`): it holds files tracked by git now".to_string()
+            "will be put back into the backup by the next `time-machine-excluder scan` (or within seconds by `time-machine-excluder watch`): it holds files tracked by git now".to_string()
         }
     };
     let why = Why {
         path: path.clone(),
         excluded,
-        excluded_by: excluded.then(|| managed.clone().map(|m| format!("daneel ({m})")).unwrap_or_else(|| "something other than daneel".into())),
+        excluded_by: excluded
+            .then(|| managed.clone().map(|m| format!("time-machine-excluder ({m})")).unwrap_or_else(|| "something other than time-machine-excluder".into())),
         covered_by,
         matches: reason.as_ref().map(Reason::describe),
         keep,
@@ -291,7 +292,7 @@ fn cmd_why(engine: &Engine, path: &Path, json: bool) -> Result<ExitCode> {
         (None, None) => "included in backups".to_string(),
     };
     println!("  Time Machine  {status}");
-    println!("  Looks like    {}", why.matches.as_deref().unwrap_or("nothing daneel knows"));
+    println!("  Looks like    {}", why.matches.as_deref().unwrap_or("nothing time-machine-excluder knows"));
     println!("  Keep          {}", why.keep.as_deref().unwrap_or("no keep mark or pattern applies"));
     println!("  Git           {}", why.git);
     println!("  Verdict       {}", why.verdict);
@@ -316,15 +317,15 @@ fn cmd_list(engine: &Engine, mine: bool, sizes: bool, json: bool) -> Result<Exit
         let size = item.bytes.map(|b| format!("{:>9}  ", scan::human_size(b))).unwrap_or_default();
         let origin = match (&item.managed, &item.matches) {
             (Some(m), _) => m.clone(),
-            (None, Some(m)) => format!("{m}, not set by daneel"),
-            (None, None) => "not set by daneel".to_string(),
+            (None, Some(m)) => format!("{m}, not set by time-machine-excluder"),
+            (None, None) => "not set by time-machine-excluder".to_string(),
         };
         println!("{size}{}  [{origin}]", cfg.display(&item.path));
     }
     let total = fp.excluded.iter().filter_map(|l| l.bytes).sum::<u64>();
-    let by_daneel = fp.excluded.iter().filter(|l| l.managed.is_some()).count();
+    let ours = fp.excluded.iter().filter(|l| l.managed.is_some()).count();
     print!(
-        "{}{} excluded director{}, {by_daneel} set by daneel",
+        "{}{} excluded director{}, {ours} set by time-machine-excluder",
         if fp.excluded.is_empty() { "" } else { "\n" },
         fp.excluded.len(),
         if fp.excluded.len() == 1 { "y" } else { "ies" }
@@ -334,7 +335,11 @@ fn cmd_list(engine: &Engine, mine: bool, sizes: bool, json: bool) -> Result<Exit
     }
     println!();
     if !fp.keep_marked.is_empty() {
-        println!("{} director{} marked to keep (`daneel undo`).", fp.keep_marked.len(), if fp.keep_marked.len() == 1 { "y is" } else { "ies are" });
+        println!(
+            "{} director{} marked to keep (`time-machine-excluder undo`).",
+            fp.keep_marked.len(),
+            if fp.keep_marked.len() == 1 { "y is" } else { "ies are" }
+        );
     }
     print_unreadable(cfg, &fp.unreadable);
     Ok(ExitCode::SUCCESS)
@@ -378,7 +383,7 @@ fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool) -> Res
     if all {
         warn_roots(cfg);
         if !dry_run && service::is_watching(&cfg.path) {
-            bail!("the background agent is running and would exclude everything again; run `daneel service uninstall` first");
+            bail!("the background agent is running and would exclude everything again; run `time-machine-excluder service uninstall` first");
         }
         let fp = scan::footprint(engine, &cfg.roots);
         let mine: Vec<_> = fp.excluded.iter().filter(|l| l.managed.is_some()).collect();
@@ -410,7 +415,7 @@ fn cmd_undo(engine: &Engine, paths: &[PathBuf], all: bool, dry_run: bool) -> Res
         }
         // Without a mark the next scan would exclude a matching directory again.
         let matches = engine.classify(&path).is_some();
-        include(&path, matches, matches.then(|| "marked to keep; `daneel exclude` reverses this".into()));
+        include(&path, matches, matches.then(|| "marked to keep; `time-machine-excluder exclude` reverses this".into()));
     }
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }

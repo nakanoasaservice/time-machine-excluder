@@ -4,14 +4,14 @@
 //! the documented `NSURLIsExcludedFromBackupKey` resource property (the same call
 //! Cargo makes for `target/`). It needs no root, travels with the directory when
 //! it is moved, and disappears when the directory is deleted. That attribute is
-//! the single source of truth: daneel keeps no database of what it excluded.
+//! the single source of truth: time-machine-excluder keeps no database of what it excluded.
 //!
 //! One quirk, measured on macOS 27: a few milliseconds after the call returns,
 //! the API applies the attribute a second time, by path, from within the calling
 //! process. Setting it twice is harmless, so nothing here depends on it, but
 //! code that clears an exclusion right after setting it *in the same process*
 //! (only `doctor` and tests would) cannot expect the removal to stick. Separate
-//! invocations, such as `daneel exclude` followed by `daneel undo`, are unaffected.
+//! invocations, such as `time-machine-excluder exclude` followed by `time-machine-excluder undo`, are unaffected.
 
 use std::io;
 use std::path::Path;
@@ -21,11 +21,11 @@ use objc2_core_foundation::{CFBoolean, CFType, CFURL, kCFBooleanFalse, kCFBoolea
 
 /// What Time Machine reads.
 pub const TM_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
-/// Written next to [`TM_XATTR`] so daneel can tell its own exclusions from
+/// Written next to [`TM_XATTR`] so time-machine-excluder can tell its own exclusions from
 /// anyone else's (Cargo, the user, other tools) and undo only those.
-pub const MANAGED_XATTR: &str = "daneel.managed";
-/// "Leave this directory in the backup" — set by `daneel undo`.
-pub const KEEP_XATTR: &str = "daneel.keep";
+pub const MANAGED_XATTR: &str = "time-machine-excluder.managed";
+/// "Leave this directory in the backup" — set by `time-machine-excluder undo`.
+pub const KEEP_XATTR: &str = "time-machine-excluder.keep";
 
 fn has_xattr(path: &Path, name: &str) -> bool {
     matches!(xattr::get(path, name), Ok(Some(_)))
@@ -35,7 +35,7 @@ pub fn is_excluded(path: &Path) -> bool {
     has_xattr(path, TM_XATTR)
 }
 
-/// The reason daneel recorded when it excluded `path`, if it was daneel.
+/// The reason time-machine-excluder recorded when it excluded `path`, if it was time-machine-excluder.
 pub fn managed_by(path: &Path) -> Option<String> {
     xattr::get(path, MANAGED_XATTR).ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned())
 }
@@ -79,7 +79,7 @@ fn explain_failure(path: &Path) -> &'static str {
     }
 }
 
-/// Exclude `path` from Time Machine and record `reason` as daneel's provenance.
+/// Exclude `path` from Time Machine and record `reason` as time-machine-excluder's provenance.
 pub fn exclude(path: &Path, reason: &str) -> Result<()> {
     if !set_backup_flag(path, true) || !is_excluded(path) {
         bail!("{}", explain_failure(path));
@@ -89,7 +89,7 @@ pub fn exclude(path: &Path, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// Put `path` back into the backup and drop daneel's provenance mark.
+/// Put `path` back into the backup and drop time-machine-excluder's provenance mark.
 pub fn include(path: &Path) -> Result<()> {
     if is_excluded(path) && (!set_backup_flag(path, false) || is_excluded(path)) {
         // Fall back to removing the attribute directly.

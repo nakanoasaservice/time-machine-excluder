@@ -1,24 +1,24 @@
-# daneel
+# time-machine-excluder
 
 Keeps dependency and build directories (`node_modules`, `target`, `.venv`, `.next`, …) out of Time Machine backups on macOS.
 
 It is a successor in spirit to [asimov](https://github.com/AsimovMac/asimov), built around three ideas:
 
 - **Event-driven.** A background agent listens to FSEvents and excludes a directory moments after it is created, instead of once a day. Time Machine backs up hourly, so a daily scan lets every new `node_modules` into at least one backup.
-- **Stateless.** An exclusion is an extended attribute on the directory itself. daneel keeps no cache or database: every run reads the truth from the filesystem, and a full pass over a home directory takes a fraction of a second.
-- **Git-aware.** A file name is only a guess. daneel acts inside git repositories, and never excludes a directory that contains files git is tracking (a committed `vendor/` or `dist/` stays in your backup). If you start tracking files in a directory it excluded earlier, it puts that directory back.
+- **Stateless.** An exclusion is an extended attribute on the directory itself. time-machine-excluder keeps no cache or database: every run reads the truth from the filesystem, and a full pass over a home directory takes a fraction of a second.
+- **Git-aware.** A file name is only a guess. time-machine-excluder acts inside git repositories, and never excludes a directory that contains files git is tracking (a committed `vendor/` or `dist/` stays in your backup). If you start tracking files in a directory it excluded earlier, it puts that directory back.
 
 Status: early. The core is tested, but it has not yet been run against a real Time Machine destination by its author. See [Limitations](#limitations).
 
 ## Quick start
 
 ```sh
-daneel scan --dry-run     # show what would be excluded; changes nothing
-daneel scan               # exclude it
-daneel service install    # keep doing it automatically from now on
+time-machine-excluder scan --dry-run     # show what would be excluded; changes nothing
+time-machine-excluder scan               # exclude it
+time-machine-excluder service install    # keep doing it automatically from now on
 ```
 
-`daneel why <dir>` explains any decision, and `daneel undo` reverses one.
+`time-machine-excluder why <dir>` explains any decision, and `time-machine-excluder undo` reverses one.
 
 ## How a directory gets excluded
 
@@ -32,17 +32,17 @@ A directory is a candidate when one of these holds:
 
 A candidate is then **kept in the backup** when any of these holds:
 
-- it is marked to keep (`daneel undo`) or matches a `keep` pattern in the config;
+- it is marked to keep (`time-machine-excluder undo`) or matches a `keep` pattern in the config;
 - it is matched by a rule but is not inside a git repository (`repos_only`, on by default);
 - it contains files tracked by git (`keep_tracked`, on by default), or git cannot be asked. While git is in the middle of an operation (a clone, a checkout) its index says nothing reliable about directories that have just appeared, so the agent waits and looks again.
 
-Otherwise daneel sets the exclusion through the documented `NSURLIsExcludedFromBackupKey` resource property, the same call Cargo makes for `target/`. That needs no root, follows the directory when it is moved, and disappears when the directory is deleted.
+Otherwise time-machine-excluder sets the exclusion through the documented `NSURLIsExcludedFromBackupKey` resource property, the same call Cargo makes for `target/`. That needs no root, follows the directory when it is moved, and disappears when the directory is deleted.
 
-**Git has the last word, later too.** When a directory daneel excluded comes to hold tracked files (a project starts committing its `vendor/`, a `git add .` sweeps up `node_modules`), the exclusion is lifted: by the agent a couple of seconds after git rewrites its index, and by every `daneel scan`. When the files are untracked again, so is the reverse. This only ever touches exclusions daneel made on its own judgement. One you made with `daneel exclude`, a path under `[caches]`, or an exclusion set by another tool stays whatever the directory holds.
+**Git has the last word, later too.** When a directory time-machine-excluder excluded comes to hold tracked files (a project starts committing its `vendor/`, a `git add .` sweeps up `node_modules`), the exclusion is lifted: by the agent a couple of seconds after git rewrites its index, and by every `time-machine-excluder scan`. When the files are untracked again, so is the reverse. This only ever touches exclusions time-machine-excluder made on its own judgement. One you made with `time-machine-excluder exclude`, a path under `[caches]`, or an exclusion set by another tool stays whatever the directory holds.
 
 Why rules only apply inside repositories: outside of one, a `node_modules` next to a `package.json` is usually part of an installed tool (an editor extension, a bundled runtime), not a project you can rebuild with one command. A cache that tags itself with `CACHEDIR.TAG` has said so explicitly, so that counts everywhere.
 
-`daneel rules` prints the active rule table (about 50 rules covering JavaScript, Python, Rust, Go, JVM, .NET, Swift, Dart, Elixir, Terraform and more).
+`time-machine-excluder rules` prints the active rule table (about 50 rules covering JavaScript, Python, Rust, Go, JVM, .NET, Swift, Dart, Elixir, Terraform and more).
 
 ## Commands
 
@@ -50,11 +50,11 @@ Why rules only apply inside repositories: outside of one, a `node_modules` next 
 | --- | --- |
 | `scan [DIR…] [-n] [-v] [--json]` | One pass over the configured roots (or the given directories). |
 | `watch [-n]` | Stay running: full scan first, then react to filesystem events. |
-| `why DIR [--json]` | Explain what daneel makes of one directory. |
+| `why DIR [--json]` | Explain what time-machine-excluder makes of one directory. |
 | `list [--mine] [--sizes] [--json]` | List excluded directories, optionally with disk usage. |
 | `exclude DIR…` | Exclude by hand, whatever the rules say. |
 | `undo DIR…` | Put a directory back into the backup and mark it so it stays there. |
-| `undo --all [-n]` | Remove every exclusion and keep mark daneel has set. |
+| `undo --all [-n]` | Remove every exclusion and keep mark time-machine-excluder has set. |
 | `rules` | Show the active rules and policy. |
 | `service install\|uninstall\|status` | Manage the background agent (a per-user LaunchAgent). |
 | `doctor` | Check config, folder access, the exclusion API, git and the agent. |
@@ -63,7 +63,7 @@ Why rules only apply inside repositories: outside of one, a `node_modules` next 
 
 ## Configuration
 
-Optional. `~/.config/daneel/config.toml` (or `--config FILE`, or `$DANEEL_CONFIG`); see [`config.example.toml`](config.example.toml).
+Optional. `~/.config/time-machine-excluder/config.toml` (or `--config FILE`, or `$TIME_MACHINE_EXCLUDER_CONFIG`); see [`config.example.toml`](config.example.toml).
 
 ```toml
 roots = ["~/code", "/Volumes/Work"]     # default: ["~"]
@@ -93,7 +93,7 @@ Five folders in your home directory are never entered: `~/Library` and `~/.Trash
 
 ## The background agent
 
-`daneel service install` writes `~/Library/LaunchAgents/daneel.agent.plist` and starts `daneel watch` at low priority. It logs to `~/Library/Logs/daneel.log`. The agent:
+`time-machine-excluder service install` writes `~/Library/LaunchAgents/time-machine-excluder.agent.plist` and starts `time-machine-excluder watch` at low priority. It logs to `~/Library/Logs/time-machine-excluder.log`. The agent:
 
 1. starts listening for events, then runs one full scan;
 2. reacts when a rule-named directory, a sentinel file, a `CACHEDIR.TAG` or a `.git` appears;
@@ -104,20 +104,20 @@ Five folders in your home directory are never entered: `~/Library` and `~/.Trash
 
 Asking git is the one thing that starts another process: about 30 ms of low-priority CPU per question. The agent asks once per repository when it starts and in its daily scan, and again when a repository's index has changed, at most every two seconds and only if that repository holds something the answer could change. Answers are remembered for as long as the index stays the same file, so rescans ask nothing.
 
-**Permission dialogs.** The first time the agent runs, macOS asks whether "daneel" may access Desktop, Documents and Downloads, one dialog each. Allow the ones where you keep projects. The agent reads those three folders apart from everything else, so the rest of your home directory is scanned and watched while the dialogs are still open, and a folder you decline is simply left alone (the log says so). Add them to `skip` if you would rather not be asked.
+**Permission dialogs.** The first time the agent runs, macOS asks whether "time-machine-excluder" may access Desktop, Documents and Downloads, one dialog each. Allow the ones where you keep projects. The agent reads those three folders apart from everything else, so the rest of your home directory is scanned and watched while the dialogs are still open, and a folder you decline is simply left alone (the log says so). Add them to `skip` if you would rather not be asked.
 
-macOS ties the permission to the exact binary. Until daneel ships as a signed release, every new build counts as a new program and is asked about again.
+macOS ties the permission to the exact binary. Until time-machine-excluder ships as a signed release, every new build counts as a new program and is asked about again.
 
 Install the binary somewhere permanent before `service install`: the agent runs the exact path it was installed from.
 
 ## Undoing everything
 
 ```sh
-daneel service uninstall
-daneel undo --all        # removes only exclusions daneel set; others are left alone
+time-machine-excluder service uninstall
+time-machine-excluder undo --all        # removes only exclusions time-machine-excluder set; others are left alone
 ```
 
-daneel leaves nothing else behind: no cache, no state files.
+time-machine-excluder leaves nothing else behind: no cache, no state files.
 
 ## Limitations
 
@@ -125,7 +125,7 @@ daneel leaves nothing else behind: no cache, no state files.
 - **Local APFS snapshots ignore exclusions.** They capture the whole volume; no tool can change that.
 - **Not yet verified against a real backup.** Exclusions are confirmed with `tmutil isexcluded`, not by inspecting a completed Time Machine backup.
 - **Unsigned binary.** Without a Developer ID signature, macOS shows its permission dialogs again after every upgrade.
-- **A directory replaced within milliseconds.** The macOS API applies an exclusion a second time, by path, a few milliseconds after the call returns. If a just-excluded directory is swapped for another one at the same path in that instant, the new one is excluded too, without daneel's provenance mark (so `undo --all` leaves it alone).
+- **A directory replaced within milliseconds.** The macOS API applies an exclusion a second time, by path, a few milliseconds after the call returns. If a just-excluded directory is swapped for another one at the same path in that instant, the new one is excluded too, without time-machine-excluder's provenance mark (so `undo --all` leaves it alone).
 - **Spotlight and iCloud Drive are out of scope** for now.
 
 ## Building
@@ -140,4 +140,4 @@ The tests set real extended attributes in temporary directories and run the watc
 
 ## Credits
 
-The built-in rule table started from asimov's `sentinels.tsv` (MIT License, © Steve Grunwell and the Asimov contributors). The name is a nod to it: R. Daneel Olivaw is the robot in Asimov's novels who quietly looks after things in the background.
+The built-in rule table started from asimov's `sentinels.tsv` (MIT License, © Steve Grunwell and the Asimov contributors).

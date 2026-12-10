@@ -1,4 +1,4 @@
-//! `daneel doctor`: check the things that fail silently otherwise.
+//! `time-machine-excluder doctor`: check the things that fail silently otherwise.
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -32,7 +32,7 @@ impl Report {
 
 /// Can the documented API set and clear an exclusion here?
 fn exclusion_round_trip() -> Result<(), String> {
-    let dir = env::temp_dir().join(format!("daneel-doctor-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("time-machine-excluder-doctor-{}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let result = exclusion::self_test(&dir).map_err(|e| format!("{e:#}"));
     let _ = fs::remove_dir_all(&dir);
@@ -46,7 +46,7 @@ fn readable(dir: &Path) -> Result<(), std::io::Error> {
 pub fn run(config: Option<&Path>) -> ExitCode {
     let mut r = Report { problems: 0 };
     let exe = env::current_exe().ok();
-    println!("daneel {}\n", env!("CARGO_PKG_VERSION"));
+    println!("time-machine-excluder {}\n", env!("CARGO_PKG_VERSION"));
 
     println!("Config");
     let engine = match Config::load(config) {
@@ -90,17 +90,17 @@ pub fn run(config: Option<&Path>) -> ExitCode {
         r.ok("no folder is blocked by macOS privacy protection (in this terminal)");
     } else {
         let list = denied.iter().map(|d| cfg.display(d)).collect::<Vec<_>>().join(", ");
-        let program = exe.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "daneel".into());
+        let program = exe.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "time-machine-excluder".into());
         r.bad(
             format!("cannot read {list}"),
-            format!("Projects in there are invisible to daneel. Add\n  {program}\nto System Settings > Privacy & Security > Full Disk Access."),
+            format!("Projects in there are invisible to time-machine-excluder. Add\n  {program}\nto System Settings > Privacy & Security > Full Disk Access."),
         );
     }
 
     println!("\nTime Machine");
     match exclusion_round_trip() {
         Ok(()) => r.ok("exclusions can be set and cleared"),
-        Err(e) => r.bad(format!("setting an exclusion failed: {e}"), "daneel cannot do its job on this system."),
+        Err(e) => r.bad(format!("setting an exclusion failed: {e}"), "time-machine-excluder cannot do its job on this system."),
     }
     match Command::new("/usr/bin/tmutil").arg("destinationinfo").output() {
         Ok(out) if String::from_utf8_lossy(&out.stdout).contains("No destinations configured") => {
@@ -122,9 +122,9 @@ pub fn run(config: Option<&Path>) -> ExitCode {
 
     println!("\nBackground agent");
     match (service::plist_path().map(|p| p.exists()).unwrap_or(false), service::is_loaded()) {
-        (false, _) => r.info("not installed; `daneel service install` makes exclusion automatic"),
-        (true, true) => r.ok("installed and loaded (`daneel service status` shows its log)"),
-        (true, false) => r.bad("installed but not loaded", "Run `daneel service install` again."),
+        (false, _) => r.info("not installed; `time-machine-excluder service install` makes exclusion automatic"),
+        (true, true) => r.ok("installed and loaded (`time-machine-excluder service status` shows its log)"),
+        (true, false) => r.bad("installed but not loaded", "Run `time-machine-excluder service install` again."),
     }
     if service::is_loaded() {
         r.info("the agent runs with its own permissions; its log reports folders it cannot read");
