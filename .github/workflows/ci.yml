@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # The tests set extended attributes, listen to FSEvents and run git, so
+    # they need a real Mac.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      # Everything below runs with the toolchain flake.lock pins, the one
+      # `nix develop` gives a contributor.
+      - name: Fetch the toolchain
+        run: nix develop --command cargo --version
+      - name: Format
+        run: nix develop --command cargo fmt --check
+      - name: Lint
+        run: nix develop --command cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: nix develop --command cargo test --locked
+      - name: Package
+        run: nix build --print-build-logs
